@@ -18,6 +18,9 @@ from kb_config import (
     KB_COLLECTION, MEM_COLLECTION, search_kb_milvus
 )
 from evaluate import EVAL_DATASET
+from rag_pipeline import (
+    HybridRetriever, compress_context, build_cited_prompt, RAGEvaluator
+)
 
 # ── 初始化 ────────────────────────────────────────────────
 llm = OpenAI(
@@ -28,6 +31,9 @@ llm = OpenAI(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 milvus_client = get_milvus_client()
 ensure_mem_collection(milvus_client)
+
+# 混合检索器（全局单例，懒加载 Reranker 权重）
+hybrid_retriever = HybridRetriever(alpha=0.7, use_rerank=True)
 
 app = FastAPI(title="企业智能问答 Agent")
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
@@ -98,43 +104,50 @@ def get_route(user_input: str) -> str:
 
 def kb_answer_with_reflection(user_input: str):
     """
-    知识库问答 + 反思纠错闭环
-    生成器：yield (event_type, content)
+    知识库问答优化版：混合检索 + 上下文压缩 + 引用溯源 + 反思纠错
+
+    生成器 yield (event_type, content)：
+        "tool"    : 工具调用提示文字
+        "sources" : list[dict]，引用来源列表（先于 text 发出）
+        "text"    : 答案 token（批量，非逐 token，确保 sources 先到达前端）
+        "retry"   : 检索策略调整提示
     """
     search_query = user_input
-    max_retries = 3
+    max_retries  = 3
 
     for attempt in range(max_retries):
-        # 检索
-        docs = search_kb(search_query)
         if attempt > 0:
             yield "tool", f"第{attempt+1}次检索：{search_query}"
 
-        # 流式生成
+        # ── 1. 混合检索（向量 + BM25 + RRF + Rerank）──────────────
+        docs = hybrid_retriever.search(search_query, top_k=5, rerank_top_n=3)
+
+        if not docs:
+            yield "text", "文档中未找到相关信息"
+            return
+
+        # ── 2. 上下文压缩（提取相关句子，降低 token 消耗）──────────
+        compressed_ctx, sources = compress_context(llm, user_input, docs)
+        if not compressed_ctx:
+            compressed_ctx = "\n".join(d["doc"]["text"] for d in docs)
+
+        # ── 3. 流式生成（带 [N] 引用标注）──────────────────────────
+        messages = build_cited_prompt(user_input, compressed_ctx)
         stream = llm.chat.completions.create(
             model="deepseek-chat",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "你是公司内部助手，只根据以下文档回答，不要编造。\n"
-                        "如果文档中没有答案，明确说'文档中未找到相关信息'。\n"
-                        f"【相关文档】\n{docs}"
-                    )
-                },
-                {"role": "user", "content": user_input}
-            ],
-            stream=True
+            messages=messages,
+            stream=True,
         )
 
-        full_answer = ""
+        full_answer  = ""
+        token_buffer = []
         for chunk in stream:
             delta = chunk.choices[0].delta.content or ""
             if delta:
                 full_answer += delta
-                yield "text", delta
+                token_buffer.append(delta)
 
-        # 反思：判断答案质量
+        # ── 4. 反思：判断答案质量 ────────────────────────────────────
         reflect = llm.chat.completions.create(
             model="deepseek-chat",
             messages=[
@@ -144,21 +157,29 @@ def kb_answer_with_reflection(user_input: str):
                         "评估回答质量，返回JSON（不要加```）：\n"
                         '{"quality":"good/bad","new_query":"..."}\n'
                         "quality=bad：回答包含'未找到'或内容不相关时。"
-                    )
+                    ),
                 },
-                {"role": "user", "content": f"问：{user_input}\n答：{full_answer}"}
-            ]
+                {"role": "user", "content": f"问：{user_input}\n答：{full_answer}"},
+            ],
         )
 
         try:
             r = json.loads(reflect.choices[0].message.content)
             if r.get("quality") == "good":
-                break
-            # 答案不好，清空已输出内容，换新 query 重试
+                # 先发引用来源，再发答案文本
+                yield "sources", sources
+                yield "text", full_answer
+                return
             search_query = r.get("new_query", user_input)
-            yield "retry", f"检索策略调整中..."
+            yield "retry", "检索策略调整中..."
         except Exception:
-            break
+            yield "sources", sources
+            yield "text", full_answer
+            return
+
+    # 超过最大重试次数，输出最后一次结果
+    yield "sources", sources
+    yield "text", full_answer
 
 
 # ── 流式 Agent 主处理 ─────────────────────────────────────
@@ -171,13 +192,16 @@ def run_agent_stream(user_input: str):
     route_label = {"kb": "知识库", "memory": "记忆管理", "general": "通用"}[route]
     yield f"data: {json.dumps({'type': 'route', 'content': route_label})}\n\n"
 
-    # 2. 知识库 Agent（含反思纠错）
+    # 2. 知识库 Agent（混合检索 + 压缩 + 引用 + 反思纠错）
     if route == "kb":
-        yield f"data: {json.dumps({'type': 'tool', 'content': '检索知识库...'})}\n\n"
+        yield f"data: {json.dumps({'type': 'tool', 'content': '混合检索知识库（向量+BM25+Rerank）...'})}\n\n"
 
         for event_type, content in kb_answer_with_reflection(user_input):
             if event_type == "text":
                 yield f"data: {json.dumps({'type': 'text', 'content': content})}\n\n"
+            elif event_type == "sources":
+                # 引用溯源事件：前端可据此渲染来源面板
+                yield f"data: {json.dumps({'type': 'sources', 'sources': content})}\n\n"
             elif event_type in ("tool", "retry"):
                 yield f"data: {json.dumps({'type': 'tool', 'content': content})}\n\n"
 
@@ -360,32 +384,46 @@ def _llm_judge(question: str, expected: str, actual: str) -> dict:
 
 
 def _eval_one_stream(item: dict):
-    """评测单题，流式 yield SSE 事件字符串"""
-    start = time.time()
+    """
+    评测单题（优化版）：
+      - 使用混合检索（向量+BM25+Rerank）
+      - 上下文压缩 + 引用溯源生成
+      - 反思纠错
+      - 附加 RAGAS 四维指标
+    """
+    start        = time.time()
     search_query = item["question"]
-    retry_count = 0
-    retrieved_topic = "无"
-    answer = ""
+    retry_count  = 0
+    answer       = ""
+    final_docs: list = []
+    evaluator    = RAGEvaluator(llm)
 
     for _ in range(3):
-        hits, docs = search_kb_milvus(milvus_client, search_query, top_k=2)
-        retrieved_topic = hits[0]["entity"]["topic"] if hits else "无"
+        # 混合检索
+        docs = hybrid_retriever.search(search_query, top_k=5, rerank_top_n=3)
+        final_docs = docs
+        retrieved_topic = docs[0]["doc"].get("topic", "无") if docs else "无"
 
-        resp = llm.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {"role": "system", "content": f"只根据文档回答，没有答案说'未找到'。\n【文档】\n{docs}"},
-                {"role": "user", "content": item["question"]}
-            ]
-        )
+        # 上下文压缩
+        compressed_ctx, _ = compress_context(llm, item["question"], docs)
+        if not compressed_ctx:
+            compressed_ctx = "\n".join(d["doc"]["text"] for d in docs)
+
+        # 生成
+        messages = build_cited_prompt(item["question"], compressed_ctx)
+        resp = llm.chat.completions.create(model="deepseek-chat", messages=messages)
         answer = resp.choices[0].message.content
 
+        # 反思
         reflect = llm.chat.completions.create(
             model="deepseek-chat",
             messages=[
-                {"role": "system", "content": '评估回答质量，返回JSON（不要加```）：{"quality":"good/bad","new_query":"..."}'},
-                {"role": "user", "content": f"问：{item['question']}\n答：{answer}"}
-            ]
+                {
+                    "role": "system",
+                    "content": '评估回答质量，返回JSON（不要加```）：{"quality":"good/bad","new_query":"..."}',
+                },
+                {"role": "user", "content": f"问：{item['question']}\n答：{answer}"},
+            ],
         )
         try:
             r = json.loads(reflect.choices[0].message.content)
@@ -396,28 +434,36 @@ def _eval_one_stream(item: dict):
         except Exception:
             break
 
-    judge = _llm_judge(item["question"], item["expected_answer"], answer)
+    judge      = _llm_judge(item["question"], item["expected_answer"], answer)
     latency_ms = round((time.time() - start) * 1000)
 
+    # RAGAS 四维评估
+    ragas = evaluator.evaluate_one(item, final_docs, answer)
+
     return {
-        "id": item["id"],
-        "question": item["question"],
-        "expected_answer": item["expected_answer"],
-        "actual_answer": answer[:200],
-        "answer_correct": judge["correct"],
-        "judge_reason": judge["reason"],
+        "id":               item["id"],
+        "question":         item["question"],
+        "expected_answer":  item["expected_answer"],
+        "actual_answer":    answer[:200],
+        "answer_correct":   judge["correct"],
+        "judge_reason":     judge["reason"],
         "retrieval_correct": retrieved_topic == item["expected_topic"],
-        "retry_count": retry_count,
-        "latency_ms": latency_ms,
-        "expected_topic": item["expected_topic"],
-        "retrieved_topic": retrieved_topic,
+        "retry_count":      retry_count,
+        "latency_ms":       latency_ms,
+        "expected_topic":   item["expected_topic"],
+        "retrieved_topic":  retrieved_topic,
+        # RAGAS 四维
+        "retrieval_recall":    ragas["retrieval_recall"],
+        "retrieval_precision": ragas["retrieval_precision"],
+        "answer_faithfulness": ragas["answer_faithfulness"],
+        "answer_relevance":    ragas["answer_relevance"],
     }
 
 
 def run_evaluation_stream():
-    """逐题评测，每题完成后立即 yield SSE 事件"""
-    if not kb_collection:
-        yield f"data: {json.dumps({'type': 'error', 'content': '知识库未初始化'})}\n\n"
+    """逐题评测，每题完成后立即 yield SSE 事件（含 RAGAS 四维指标）"""
+    if not milvus_client.has_collection(KB_COLLECTION):
+        yield f"data: {json.dumps({'type': 'error', 'content': '知识库未初始化，请先运行 rebuild_kb.py'})}\n\n"
         return
 
     results = []
@@ -430,22 +476,32 @@ def run_evaluation_stream():
         results.append(result)
         yield f"data: {json.dumps({'type': 'eval_progress', 'result': result})}\n\n"
 
-    # 汇总指标
+    # 汇总指标（传统 + RAGAS 四维）
     answer_correct    = sum(1 for r in results if r["answer_correct"])
     retrieval_correct = sum(1 for r in results if r["retrieval_correct"])
     total_retries     = sum(r["retry_count"] for r in results)
     latencies         = [r["latency_ms"] for r in results]
 
+    def _avg(key: str) -> float:
+        return round(sum(r[key] for r in results) / total, 4)
+
     report = {
-        "timestamp": datetime.datetime.now().isoformat(),
+        "timestamp":      datetime.datetime.now().isoformat(),
         "total_questions": total,
+        "retrieval_mode":  "hybrid (vector + BM25 + RRF + rerank)",
         "metrics": {
+            # 传统指标
             "answer_accuracy":    f"{answer_correct}/{total} ({answer_correct/total*100:.1f}%)",
             "retrieval_accuracy": f"{retrieval_correct}/{total} ({retrieval_correct/total*100:.1f}%)",
             "retry_rate":         f"{total_retries}/{total} ({total_retries/total*100:.1f}%)",
             "avg_latency_ms":     round(sum(latencies) / total),
             "min_latency_ms":     min(latencies),
             "max_latency_ms":     max(latencies),
+            # RAGAS 四维（平均分）
+            "ragas_retrieval_recall":    _avg("retrieval_recall"),
+            "ragas_retrieval_precision": _avg("retrieval_precision"),
+            "ragas_answer_faithfulness": _avg("answer_faithfulness"),
+            "ragas_answer_relevance":    _avg("answer_relevance"),
         },
         "details": results
     }

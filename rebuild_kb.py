@@ -1,11 +1,15 @@
 """
 重建知识库（Milvus Lite 版）
 运行一次即可：python rebuild_kb.py
+
+优化：使用滑动窗口分块（chunk_size=150, overlap=30），
+      每个文档拆成多个 chunk，并存储 doc_id / chunk_index 便于溯源。
 """
 from kb_config import (
     get_milvus_client, embed, _make_schema,
     KB_COLLECTION, EMBED_DIM
 )
+from rag_pipeline import chunk_document
 
 DOCUMENTS = [
     {
@@ -63,38 +67,45 @@ def main():
     schema, index_params = _make_schema(client)
     client.create_collection(KB_COLLECTION, schema=schema, index_params=index_params)
 
-    print(f"加载 BGE 模型，生成 {len(DOCUMENTS)} 个文档的向量...")
-    texts = [d["text"] for d in DOCUMENTS]
+    # 1. 分块：每个文档拆为若干 chunk
+    all_chunks: list[dict] = []
+    for doc in DOCUMENTS:
+        chunks = chunk_document(doc, chunk_size=150, overlap=30)
+        all_chunks.extend(chunks)
+        print(f"  {doc['id']} ({doc['topic']}) → {len(chunks)} 个 chunk")
+
+    # 2. 批量向量化
+    print(f"\n加载 BGE 模型，对 {len(all_chunks)} 个 chunk 生成向量...")
+    texts   = [c["text"] for c in all_chunks]
     vectors = embed(texts)
 
-    data = [
-        {
-            "id":       d["id"],
-            "vector":   vectors[i],
-            "text":     d["text"],
-            "topic":    d["topic"],
-            "category": d["category"],
-        }
-        for i, d in enumerate(DOCUMENTS)
-    ]
-    client.insert(KB_COLLECTION, data)
-    print(f"知识库重建完成，共 {len(DOCUMENTS)} 个文档")
+    # 3. 填充向量并插入
+    for chunk, vec in zip(all_chunks, vectors):
+        chunk["vector"] = vec
 
-    # 验证检索
-    print("-" * 40)
+    client.insert(KB_COLLECTION, all_chunks)
+    print(f"知识库重建完成：{len(DOCUMENTS)} 个文档 → {len(all_chunks)} 个 chunk\n")
+
+    # 4. 验证检索（向量检索）
+    print("─" * 45)
+    print("检索验证（向量检索）：")
     test_queries = [
         "代码单元测试覆盖率要求是多少？",
         "周五下午能不能上线新功能？",
         "出差住宿费最多多少？",
     ]
-    from kb_config import embed as _embed
     for q in test_queries:
-        vec = _embed([q])[0]
-        results = client.search(KB_COLLECTION, [vec], limit=1, output_fields=["topic", "text"])
+        vec     = embed([q])[0]
+        results = client.search(
+            KB_COLLECTION, [vec],
+            limit=1,
+            output_fields=["topic", "doc_id", "chunk_index", "text"]
+        )
         hit = results[0][0] if results[0] else None
         if hit:
+            e = hit["entity"]
             print(f"  问：{q}")
-            print(f"  → 命中【{hit['entity']['topic']}】: {hit['entity']['text'][:40]}...")
+            print(f"  → 【{e['topic']}】{e['doc_id']}_c{e['chunk_index']} | {e['text'][:40]}...")
         print()
 
 

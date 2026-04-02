@@ -26,54 +26,63 @@ kb_ready = milvus_client.has_collection(KB_COLLECTION)
 
 
 # ── 评测数据集 ────────────────────────────────────────────
+# relevant_doc_ids: 该题应命中的父文档 ID，用于计算检索召回率和精确率
 EVAL_DATASET = [
     {
         "id": "Q001",
         "question": "出差住宿费最多报多少？",
         "expected_answer": "国内出差住宿费不超过500元每天",
-        "expected_topic": "报销"
+        "expected_topic": "报销",
+        "relevant_doc_ids": ["doc1"],
     },
     {
         "id": "Q002",
         "question": "工作满3年有多少天年假？",
         "expected_answer": "工作满3年享有10天年假",
-        "expected_topic": "假期"
+        "expected_topic": "假期",
+        "relevant_doc_ids": ["doc2"],
     },
     {
         "id": "Q003",
         "question": "代码单元测试覆盖率要求是多少？",
         "expected_answer": "单元测试覆盖率不低于80%",
-        "expected_topic": "规范"
+        "expected_topic": "规范",
+        "relevant_doc_ids": ["doc3"],
     },
     {
         "id": "Q004",
         "question": "周五下午可以发布代码吗？",
         "expected_answer": "不可以，禁止周五下午发布",
-        "expected_topic": "部署"
+        "expected_topic": "部署",
+        "relevant_doc_ids": ["doc4"],
     },
     {
         "id": "Q005",
         "question": "绩效S级年终奖系数是多少？",
         "expected_answer": "绩效S级系数为2.0",
-        "expected_topic": "绩效"
+        "expected_topic": "绩效",
+        "relevant_doc_ids": ["doc5"],
     },
     {
         "id": "Q006",
         "question": "餐费报销上限是多少？",
         "expected_answer": "餐费不超过100元每天",
-        "expected_topic": "报销"
+        "expected_topic": "报销",
+        "relevant_doc_ids": ["doc1"],
     },
     {
         "id": "Q007",
         "question": "生产环境发布需要谁审批？",
         "expected_answer": "生产环境发布需要技术负责人审批",
-        "expected_topic": "部署"
+        "expected_topic": "部署",
+        "relevant_doc_ids": ["doc4"],
     },
     {
         "id": "Q008",
         "question": "绩效C级需要做什么？",
         "expected_answer": "绩效C级需要制定改进计划",
-        "expected_topic": "绩效"
+        "expected_topic": "绩效",
+        "relevant_doc_ids": ["doc5"],
     },
 ]
 
@@ -248,13 +257,47 @@ if __name__ == "__main__":
         print("知识库未初始化，请先运行 rebuild_kb.py")
         sys.exit(1)
 
-    print(f"开始评测，共 {len(EVAL_DATASET)} 题（LLM 语义评测）...")
+    # ── 传统评测（向量检索 + LLM 语义评分）────────────────────
+    print(f"开始传统评测，共 {len(EVAL_DATASET)} 题（LLM 语义评测）...")
     print("-" * 52)
 
     results = [evaluate_one(item) for item in EVAL_DATASET]
     report  = generate_report(results)
     print_report(report)
 
+    # ── RAGAS 四维评测（混合检索 + 召回率/精确率/忠实度/相关性）──
+    print("\n" + "=" * 52)
+    print("  RAGAS 四维评测（混合检索 + 上下文压缩）")
+    print("=" * 52)
+    print("  ① 检索召回率  (Retrieval Recall)")
+    print("  ② 检索精确率  (Retrieval Precision)")
+    print("  ③ 答案忠实度  (Answer Faithfulness) — 无幻觉")
+    print("  ④ 答案相关性  (Answer Relevance)   — 切题程度")
+    print("-" * 52)
+
+    from rag_pipeline import HybridRetriever, RAGEvaluator
+
+    retriever = HybridRetriever(alpha=0.7, use_rerank=True)
+    evaluator = RAGEvaluator(llm)
+    ragas     = evaluator.evaluate_dataset(EVAL_DATASET, retriever, llm)
+
+    if ragas:
+        print("\n── RAGAS 汇总 ──────────────────────────────────────")
+        print(f"  检索召回率  (Recall)      : {ragas['retrieval_recall']:.4f}"
+              f"  ({ragas['retrieval_recall']*100:.1f}%)")
+        print(f"  检索精确率  (Precision)   : {ragas['retrieval_precision']:.4f}"
+              f"  ({ragas['retrieval_precision']*100:.1f}%)")
+        print(f"  答案忠实度  (Faithfulness): {ragas['answer_faithfulness']:.4f}"
+              f"  ({ragas['answer_faithfulness']*100:.1f}%)")
+        print(f"  答案相关性  (Relevance)   : {ragas['answer_relevance']:.4f}"
+              f"  ({ragas['answer_relevance']*100:.1f}%)")
+        print("=" * 52)
+
+        report["ragas_metrics"] = {
+            k: v for k, v in ragas.items() if k != "details"
+        }
+
+    # 保存合并报告
     path = f"eval_report_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     with open(path, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
