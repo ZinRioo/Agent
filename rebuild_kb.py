@@ -1,112 +1,185 @@
 """
-重建知识库（Milvus Lite 版）
-运行一次即可：python rebuild_kb.py
+Build or incrementally update the knowledge base from external sources.
 
-优化：使用滑动窗口分块（chunk_size=150, overlap=30），
-      每个文档拆成多个 chunk，并存储 doc_id / chunk_index 便于溯源。
+Usage:
+    python rebuild_kb.py
 """
-from kb_config import (
-    get_milvus_client, embed, _make_schema,
-    KB_COLLECTION, EMBED_DIM
-)
+from __future__ import annotations
+
+import json
+import os
+
+from kb_config import get_milvus_client, embed, _make_schema, KB_COLLECTION
+from loaders import load_documents_from_source
 from rag_pipeline import chunk_document
 
-DOCUMENTS = [
-    {
-        "id": "doc1",
-        "text": "公司报销流程：员工出差需提前填写出差申请单，经部门主管审批后方可出发。"
-                "报销时需提供发票原件、出差申请单及行程单。差旅费报销标准："
-                "国内出差住宿费不超过500元/天，餐费不超过100元/天。",
-        "topic": "报销",
-        "category": "HR"
-    },
-    {
-        "id": "doc2",
-        "text": "年假政策：员工工作满1年享有5天年假，满3年享有10天年假，满10年享有15天年假。"
-                "年假需提前3天申请，经主管批准后方可休假。未使用的年假可在次年3月前补休。",
-        "topic": "假期",
-        "category": "HR"
-    },
-    {
-        "id": "doc3",
-        "text": "技术栈规范：后端服务统一使用 Python 3.10+ 或 Go 1.21+。"
-                "数据库主库使用 PostgreSQL，缓存使用 Redis。"
-                "所有 API 必须遵循 RESTful 规范，并提供 OpenAPI 文档。"
-                "代码必须通过单元测试，覆盖率不低于 80%。",
-        "topic": "规范",
-        "category": "技术"
-    },
-    {
-        "id": "doc4",
-        "text": "部署流程：代码合并到 main 分支后自动触发 CI/CD 流水线。"
-                "测试环境自动部署，生产环境需要技术负责人审批。"
-                "每次发布需填写发布单，记录变更内容和回滚方案。"
-                "发布时间窗口为工作日 14:00-17:00，禁止周五下午发布。",
-        "topic": "部署",
-        "category": "技术"
-    },
-    {
-        "id": "doc5",
-        "text": "绩效考核：每季度进行一次绩效评估，分为 S/A/B/C 四个等级。"
-                "S 级占比不超过 10%，C 级需要制定改进计划。"
-                "绩效与年终奖挂钩：S 级系数 2.0，A 级系数 1.5，B 级系数 1.0，C 级系数 0.5。",
-        "topic": "绩效",
-        "category": "HR"
-    },
-]
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SOURCES_CONFIG_PATH = os.path.join(BASE_DIR, "kb_sources.json")
+
+
+def load_source_configs() -> list[dict]:
+    with open(SOURCES_CONFIG_PATH, encoding="utf-8") as f:
+        sources = json.load(f)
+
+    resolved = []
+    for source in sources:
+        item = dict(source)
+        item["path"] = os.path.abspath(os.path.join(BASE_DIR, source["path"]))
+        resolved.append(item)
+    return resolved
+
+
+def load_documents() -> list[dict]:
+    all_docs: list[dict] = []
+    for source in load_source_configs():
+        docs = load_documents_from_source(source)
+        print(f"Loaded {len(docs)} documents from {source['path']}")
+        all_docs.extend(docs)
+    return all_docs
+
+
+def ensure_kb_collection(client):
+    if not client.has_collection(KB_COLLECTION):
+        schema, index_params = _make_schema(client)
+        client.create_collection(KB_COLLECTION, schema=schema, index_params=index_params)
+
+
+def load_existing_chunk_rows(client) -> list[dict]:
+    if not client.has_collection(KB_COLLECTION):
+        return []
+    return client.query(
+        KB_COLLECTION,
+        filter='id != ""',
+        output_fields=["id", "doc_id", "content_hash", "title", "source_path"],
+    )
+
+
+def group_existing_docs(rows: list[dict]) -> dict[str, dict]:
+    grouped: dict[str, dict] = {}
+    for row in rows:
+        doc_id = row.get("doc_id")
+        if not doc_id:
+            continue
+        entry = grouped.setdefault(
+            doc_id,
+            {
+                "content_hash": row.get("content_hash", ""),
+                "chunk_ids": [],
+                "title": row.get("title", ""),
+                "source_path": row.get("source_path", ""),
+            },
+        )
+        entry["chunk_ids"].append(row["id"])
+        if not entry["content_hash"] and row.get("content_hash"):
+            entry["content_hash"] = row["content_hash"]
+    return grouped
+
+
+def collect_changed_docs(documents: list[dict], existing_docs: dict[str, dict]):
+    new_docs = []
+    changed_docs = []
+    unchanged_docs = []
+
+    for doc in documents:
+        existing = existing_docs.get(doc["id"])
+        if existing is None:
+            new_docs.append(doc)
+        elif existing.get("content_hash") != doc.get("content_hash"):
+            changed_docs.append(doc)
+        else:
+            unchanged_docs.append(doc)
+
+    return new_docs, changed_docs, unchanged_docs
+
+
+def build_chunks(documents: list[dict]) -> list[dict]:
+    chunks: list[dict] = []
+    for doc in documents:
+        current = chunk_document(doc, chunk_size=150, overlap=30)
+        chunks.extend(current)
+        print(f"  {doc['id']} ({doc['title']}) -> {len(current)} chunks")
+    return chunks
+
+
+def sanity_check(client):
+    print("-" * 45)
+    print("Sanity check")
+    for query in ["年假政策", "报销标准", "部署流程"]:
+        vec = embed([query])[0]
+        results = client.search(
+            KB_COLLECTION,
+            [vec],
+            limit=1,
+            output_fields=["title", "topic", "source_path", "doc_id", "chunk_index", "text"],
+        )
+        hit = results[0][0] if results and results[0] else None
+        if not hit:
+            print(f"  Q: {query}\n  -> no hit\n")
+            continue
+        entity = hit["entity"]
+        print(f"  Q: {query}")
+        print(
+            "  -> "
+            f"{entity.get('title', entity.get('doc_id'))} | "
+            f"{entity.get('source_path', '')} | "
+            f"{entity.get('text', '')[:40]}..."
+        )
+        print()
 
 
 def main():
     client = get_milvus_client()
+    ensure_kb_collection(client)
 
-    # 删除旧知识库，重建
-    if client.has_collection(KB_COLLECTION):
-        client.drop_collection(KB_COLLECTION)
-        print("已删除旧知识库")
+    documents = load_documents()
+    if not documents:
+        raise RuntimeError("No documents found. Put .md/.txt/.json files under ./docs first.")
 
-    schema, index_params = _make_schema(client)
-    client.create_collection(KB_COLLECTION, schema=schema, index_params=index_params)
+    existing_rows = load_existing_chunk_rows(client)
+    existing_docs = group_existing_docs(existing_rows)
+    current_doc_ids = {doc["id"] for doc in documents}
+    existing_doc_ids = set(existing_docs)
+    deleted_doc_ids = existing_doc_ids - current_doc_ids
 
-    # 1. 分块：每个文档拆为若干 chunk
-    all_chunks: list[dict] = []
-    for doc in DOCUMENTS:
-        chunks = chunk_document(doc, chunk_size=150, overlap=30)
-        all_chunks.extend(chunks)
-        print(f"  {doc['id']} ({doc['topic']}) → {len(chunks)} 个 chunk")
+    new_docs, changed_docs, unchanged_docs = collect_changed_docs(documents, existing_docs)
+    docs_to_upsert = new_docs + changed_docs
 
-    # 2. 批量向量化
-    print(f"\n加载 BGE 模型，对 {len(all_chunks)} 个 chunk 生成向量...")
-    texts   = [c["text"] for c in all_chunks]
-    vectors = embed(texts)
+    print(
+        f"KB sync plan: {len(new_docs)} new, "
+        f"{len(changed_docs)} changed, "
+        f"{len(unchanged_docs)} unchanged, "
+        f"{len(deleted_doc_ids)} deleted"
+    )
 
-    # 3. 填充向量并插入
-    for chunk, vec in zip(all_chunks, vectors):
-        chunk["vector"] = vec
+    delete_ids: list[str] = []
+    for doc_id in deleted_doc_ids:
+        delete_ids.extend(existing_docs[doc_id]["chunk_ids"])
+    for doc in changed_docs:
+        delete_ids.extend(existing_docs.get(doc["id"], {}).get("chunk_ids", []))
 
-    client.insert(KB_COLLECTION, all_chunks)
-    print(f"知识库重建完成：{len(DOCUMENTS)} 个文档 → {len(all_chunks)} 个 chunk\n")
+    if delete_ids:
+        client.delete(KB_COLLECTION, ids=delete_ids)
+        print(f"Deleted {len(delete_ids)} stale chunks")
 
-    # 4. 验证检索（向量检索）
-    print("─" * 45)
-    print("检索验证（向量检索）：")
-    test_queries = [
-        "代码单元测试覆盖率要求是多少？",
-        "周五下午能不能上线新功能？",
-        "出差住宿费最多多少？",
-    ]
-    for q in test_queries:
-        vec     = embed([q])[0]
-        results = client.search(
-            KB_COLLECTION, [vec],
-            limit=1,
-            output_fields=["topic", "doc_id", "chunk_index", "text"]
-        )
-        hit = results[0][0] if results[0] else None
-        if hit:
-            e = hit["entity"]
-            print(f"  问：{q}")
-            print(f"  → 【{e['topic']}】{e['doc_id']}_c{e['chunk_index']} | {e['text'][:40]}...")
-        print()
+    if docs_to_upsert:
+        chunks = build_chunks(docs_to_upsert)
+        print(f"\nEmbedding {len(chunks)} chunks...")
+        vectors = embed([chunk["text"] for chunk in chunks])
+        for chunk, vec in zip(chunks, vectors):
+            chunk["vector"] = vec
+        client.insert(KB_COLLECTION, chunks)
+        print(f"Inserted {len(chunks)} chunks from {len(docs_to_upsert)} documents")
+    else:
+        print("No changed documents detected, skipping embeddings")
+
+    total_docs = len(documents)
+    final_rows = load_existing_chunk_rows(client)
+    print(
+        f"Knowledge base sync complete: {total_docs} docs tracked, "
+        f"{len(final_rows)} chunks stored\n"
+    )
+    sanity_check(client)
 
 
 if __name__ == "__main__":

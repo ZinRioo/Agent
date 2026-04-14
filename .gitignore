@@ -40,3 +40,13 @@ Thumbs.db
 # Logs
 *.log
 logs/
+
+# Virtual environment (myenv)
+myenv/
+
+# Database files
+milvus_db.db
+*.db
+
+# Training outputs
+outputs/

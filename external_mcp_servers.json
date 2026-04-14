@@ -1,0 +1,9 @@
+{
+  "external_policy_server": {
+    "command": "python",
+    "args": [
+      "D:\\path\\to\\other-mcp-project\\server.py"
+    ],
+    "env": {}
+  }
+}

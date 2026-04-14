@@ -9,7 +9,7 @@ import json
 import time
 import datetime
 from openai import OpenAI
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from pydantic import BaseModel
@@ -21,6 +21,8 @@ from evaluate import EVAL_DATASET
 from rag_pipeline import (
     HybridRetriever, compress_context, build_cited_prompt, RAGEvaluator
 )
+from skills import get_skill, list_skills
+from skills.external_adapter import call_mcp_tool
 
 # ── 初始化 ────────────────────────────────────────────────
 llm = OpenAI(
@@ -29,6 +31,7 @@ llm = OpenAI(
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_API_KEY = os.environ.get("APP_API_KEY", "").strip()
 milvus_client = get_milvus_client()
 ensure_mem_collection(milvus_client)
 
@@ -37,6 +40,13 @@ hybrid_retriever = HybridRetriever(alpha=0.7, use_rerank=True)
 
 app = FastAPI(title="企业智能问答 Agent")
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)):
+    if not APP_API_KEY:
+        return
+    if x_api_key != APP_API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
 
 
 # ── 核心功能模块 ──────────────────────────────────────────
@@ -80,6 +90,50 @@ def get_memories(query: str, top_k: int = 3) -> str:
     ])
 
 
+def hybrid_search(query: str, top_k: int = 5, rerank_top_n: int = 3) -> list:
+    """Run the hybrid retriever and return ranked document chunks."""
+    return hybrid_retriever.search(query, top_k=top_k, rerank_top_n=rerank_top_n)
+
+
+TOOL_REGISTRY = {
+    "search_kb": search_kb,
+    "save_memory": save_memory,
+    "get_memories": get_memories,
+    "hybrid_search": hybrid_search,
+}
+
+
+def call_tool(tool_name: str, **kwargs):
+    tool = TOOL_REGISTRY[tool_name]
+    return tool(**kwargs)
+
+
+def route_skill(user_input: str) -> str:
+    """Route the user request to a registered skill."""
+    skill_names = {skill.name for skill in list_skills()}
+    skill_options = "\n".join(
+        f"{skill.name}: {skill.description}" for skill in list_skills()
+    )
+    resp = llm.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "选择最合适的技能名，只返回技能名本身。\n"
+                    f"{skill_options}\n"
+                    "如果用户在问公司制度、流程、规范、报销、假期、部署、绩效等，用 kb。\n"
+                    "如果用户在提供个人信息、偏好、待办，或追问之前说过的内容，用 memory。\n"
+                    "其余开放式问题用 general。"
+                ),
+            },
+            {"role": "user", "content": user_input},
+        ],
+    )
+    skill_name = resp.choices[0].message.content.strip().lower()
+    return skill_name if skill_name in skill_names else "general"
+
+
 def get_route(user_input: str) -> str:
     """意图识别：判断问题路由到哪个 Agent"""
     resp = llm.chat.completions.create(
@@ -120,7 +174,7 @@ def kb_answer_with_reflection(user_input: str):
             yield "tool", f"第{attempt+1}次检索：{search_query}"
 
         # ── 1. 混合检索（向量 + BM25 + RRF + Rerank）──────────────
-        docs = hybrid_retriever.search(search_query, top_k=5, rerank_top_n=3)
+        docs = call_tool("hybrid_search", query=search_query, top_k=5, rerank_top_n=3)
 
         if not docs:
             yield "text", "文档中未找到相关信息"
@@ -183,6 +237,90 @@ def kb_answer_with_reflection(user_input: str):
 
 
 # ── 流式 Agent 主处理 ─────────────────────────────────────
+
+def emit_event(event_type: str, **payload):
+    body = {"type": event_type, **payload}
+    return f"data: {json.dumps(body)}\n\n"
+
+
+def run_memory_skill_stream(user_input: str):
+    skill = get_skill("memory")
+    existing = call_tool("get_memories", query=user_input)
+    system = (
+        f"{skill.system_prompt}\n\n"
+        f"【已有记忆】\n{existing if existing else '暂无'}\n\n"
+        "如果用户在提供需要跨会话保留的信息，先输出“保存记忆: <内容>”。\n"
+        "如果用户是在查询之前说过的内容，直接基于记忆回答。"
+    )
+
+    stream = llm.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_input},
+        ],
+        stream=True,
+    )
+
+    full_answer = ""
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content or ""
+        if delta:
+            full_answer += delta
+            yield emit_event("text", content=delta)
+
+    if full_answer.startswith("保存记忆:"):
+        content = full_answer.replace("保存记忆:", "", 1).strip()
+        if content:
+            saved = call_tool("save_memory", content=content)
+            yield emit_event("tool", content=f"已保存记忆: {saved}")
+
+
+def run_general_skill_stream(user_input: str):
+    skill = get_skill("general")
+    memories = call_tool("get_memories", query=user_input)
+    system = skill.system_prompt
+    if memories:
+        system += f"\n\n【用户记忆】\n{memories}"
+
+    stream = llm.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_input},
+        ],
+        stream=True,
+    )
+
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content or ""
+        if delta:
+            yield emit_event("text", content=delta)
+
+
+def run_external_skill_stream(user_input: str, skill):
+    adapter = skill.adapter
+    if adapter != "mcp_stdio":
+        yield emit_event("tool", content=f"Unsupported external adapter: {adapter}")
+        yield emit_event("text", content="外部技能适配器未实现。")
+        return
+
+    config = skill.adapter_config or {}
+    tool_label = ", ".join(skill.allowed_tools) if skill.allowed_tools else "external tool"
+    yield emit_event("tool", content=f"调用外部技能: {tool_label}")
+
+    try:
+        result = call_mcp_tool(config, user_input)
+    except Exception as exc:
+        yield emit_event("tool", content=f"外部技能调用失败: {exc}")
+        yield emit_event("text", content="外部技能调用失败，请检查 MCP server 配置。")
+        return
+
+    if result:
+        yield emit_event("text", content=result)
+    else:
+        yield emit_event("text", content="外部技能未返回结果。")
+
 
 def run_agent_stream(user_input: str):
     """完整 Agent 流程的流式生成器"""
@@ -264,6 +402,41 @@ def run_agent_stream(user_input: str):
 # ── API 路由 ─────────────────────────────────────────────
 
 # 对话记录（内存，最多保留 100 条）
+def run_agent_stream_v2(user_input: str):
+    """Skill-based agent stream with explicit router + skill + tool stages."""
+    skill_name = route_skill(user_input)
+    skill = get_skill(skill_name)
+
+    yield emit_event("route", content=skill.label)
+    yield emit_event(
+        "skill",
+        content=skill.name,
+        tools=list(skill.allowed_tools),
+        source=skill.source,
+    )
+
+    if skill_name == "kb":
+        yield emit_event("tool", content="调用 hybrid_search 检索知识库")
+        for event_type, content in kb_answer_with_reflection(user_input):
+            if event_type == "text":
+                yield emit_event("text", content=content)
+            elif event_type == "sources":
+                yield emit_event("sources", sources=content)
+            elif event_type in ("tool", "retry"):
+                yield emit_event("tool", content=content)
+    elif skill_name == "memory":
+        for event in run_memory_skill_stream(user_input):
+            yield event
+    elif skill.source == "external":
+        for event in run_external_skill_stream(user_input, skill):
+            yield event
+    else:
+        for event in run_general_skill_stream(user_input):
+            yield event
+
+    yield emit_event("done")
+
+
 chat_log: list = []
 
 class ChatRequest(BaseModel):
@@ -285,16 +458,16 @@ async def index():
 
 
 @app.post("/chat")
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, _: None = Depends(require_api_key)):
     return StreamingResponse(
-        run_agent_stream(req.message),
+        run_agent_stream_v2(req.message),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     )
 
 
 @app.post("/chat-logs")
-async def add_chat_log(req: ChatLogRequest):
+async def add_chat_log(req: ChatLogRequest, _: None = Depends(require_api_key)):
     """前端聊天完成后调用，保存 Q&A 到对话记录"""
     chat_log.append({
         "id": f"U{len(chat_log)+1:03d}",
@@ -309,18 +482,18 @@ async def add_chat_log(req: ChatLogRequest):
 
 
 @app.get("/chat-logs")
-async def get_chat_logs():
+async def get_chat_logs(_: None = Depends(require_api_key)):
     return JSONResponse({"logs": list(reversed(chat_log))})
 
 
 @app.delete("/chat-logs")
-async def clear_chat_logs():
+async def clear_chat_logs(_: None = Depends(require_api_key)):
     chat_log.clear()
     return JSONResponse({"status": "cleared"})
 
 
 @app.get("/memories")
-async def list_memories():
+async def list_memories(_: None = Depends(require_api_key)):
     stats = milvus_client.get_collection_stats(MEM_COLLECTION)
     if stats["row_count"] == 0:
         return JSONResponse({"memories": []})
@@ -336,7 +509,7 @@ async def list_memories():
 
 
 @app.delete("/memories")
-async def clear_memories():
+async def clear_memories(_: None = Depends(require_api_key)):
     results = milvus_client.query(MEM_COLLECTION, filter='id != ""', output_fields=["id"])
     ids = [r["id"] for r in results]
     if ids:
@@ -352,6 +525,28 @@ async def health():
         "status": "ok",
         "kb_ready": kb_ready,
         "memory_count": mem_count
+    })
+
+
+@app.get("/auth-status")
+async def auth_status():
+    return JSONResponse({"enabled": bool(APP_API_KEY)})
+
+
+@app.get("/skills")
+async def get_skills(_: None = Depends(require_api_key)):
+    return JSONResponse({
+        "skills": [
+            {
+                "name": skill.name,
+                "label": skill.label,
+                "description": skill.description,
+                "allowed_tools": list(skill.allowed_tools),
+                "source": skill.source,
+                "adapter": skill.adapter,
+            }
+            for skill in list_skills()
+        ]
     })
 
 
@@ -585,7 +780,7 @@ def run_custom_eval_stream(items: list):
 
 
 @app.post("/evaluate")
-async def evaluate(req: EvalRequest):
+async def evaluate(req: EvalRequest, _: None = Depends(require_api_key)):
     if req.mode == "custom":
         generator = run_custom_eval_stream(req.items)
     else:

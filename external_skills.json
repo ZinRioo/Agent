@@ -1,0 +1,17 @@
+[
+  {
+    "name": "external_policy_lookup",
+    "label": "外部政策查询",
+    "description": "当问题应该交给外部 MCP 服务查询时使用，例如外部知识库、第三方业务系统或其他团队的 Agent。",
+    "allowed_tools": ["mcp:external:lookup_policy"],
+    "system_prompt": "当问题更适合外部 MCP 服务处理时使用该技能。",
+    "enabled": false,
+    "adapter": "mcp_stdio",
+    "adapter_config": {
+      "server_name": "external_policy_server",
+      "tool_name": "lookup_policy",
+      "argument_name": "query",
+      "timeout_ms": 60000
+    }
+  }
+]

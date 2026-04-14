@@ -52,8 +52,12 @@ def chunk_document(doc: dict, chunk_size: int = 150, overlap: int = 30) -> list[
             "doc_id":      doc["id"],
             "chunk_index": idx,
             "text":        piece,
+            "content_hash": doc.get("content_hash", ""),
             "topic":       doc.get("topic", ""),
             "category":    doc.get("category", ""),
+            "title":       doc.get("title", ""),
+            "source_type": doc.get("source_type", ""),
+            "source_path": doc.get("source_path", ""),
         })
 
         advance = len(piece) - overlap
@@ -156,7 +160,10 @@ class HybridRetriever:
             self._docs_cache = self._client.query(
                 KB_COLLECTION,
                 filter='id != ""',
-                output_fields=["id", "text", "topic", "category", "doc_id", "chunk_index"],
+                output_fields=[
+                    "id", "text", "topic", "category", "doc_id", "chunk_index",
+                    "title", "source_type", "source_path",
+                ],
             )
         return self._docs_cache
 
@@ -172,7 +179,10 @@ class HybridRetriever:
             KB_COLLECTION,
             [vec],
             limit=top_k,
-            output_fields=["id", "text", "topic", "category", "doc_id", "chunk_index"],
+            output_fields=[
+                "id", "text", "topic", "category", "doc_id", "chunk_index",
+                "title", "source_type", "source_path",
+            ],
         )[0]
         return [{"doc": h["entity"], "vec_score": float(h["distance"])} for h in hits]
 
@@ -310,10 +320,13 @@ def compress_context(
     cited_indices = sorted({int(m) for m in re.findall(r"\[(\d+)\]", compressed)})
     sources = [
         {
-            "ref":     f"[{idx}]",
-            "doc_id":  docs[idx - 1]["doc"].get("doc_id", docs[idx - 1]["doc"]["id"]),
-            "topic":   docs[idx - 1]["doc"].get("topic", ""),
-            "snippet": docs[idx - 1]["doc"]["text"][:80],
+            "ref":         f"[{idx}]",
+            "doc_id":      docs[idx - 1]["doc"].get("doc_id", docs[idx - 1]["doc"]["id"]),
+            "topic":       docs[idx - 1]["doc"].get("topic", ""),
+            "title":       docs[idx - 1]["doc"].get("title", ""),
+            "source_type": docs[idx - 1]["doc"].get("source_type", ""),
+            "source_path": docs[idx - 1]["doc"].get("source_path", ""),
+            "snippet":     docs[idx - 1]["doc"]["text"][:80],
         }
         for idx in cited_indices
         if 1 <= idx <= len(docs)
@@ -324,10 +337,13 @@ def compress_context(
         compressed = numbered
         sources = [
             {
-                "ref":     f"[{i}]",
-                "doc_id":  d["doc"].get("doc_id", d["doc"]["id"]),
-                "topic":   d["doc"].get("topic", ""),
-                "snippet": d["doc"]["text"][:80],
+                "ref":         f"[{i}]",
+                "doc_id":      d["doc"].get("doc_id", d["doc"]["id"]),
+                "topic":       d["doc"].get("topic", ""),
+                "title":       d["doc"].get("title", ""),
+                "source_type": d["doc"].get("source_type", ""),
+                "source_path": d["doc"].get("source_path", ""),
+                "snippet":     d["doc"]["text"][:80],
             }
             for i, d in enumerate(docs, 1)
         ]
