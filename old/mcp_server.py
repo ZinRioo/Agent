@@ -19,8 +19,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp import types
 from kb_config import (
-    get_milvus_client, embed, ensure_mem_collection,
-    KB_COLLECTION, MEM_COLLECTION, search_kb_milvus
+    get_db_client, embed, ensure_mem_collection,
+    KB_COLLECTION, MEM_COLLECTION, search_kb
 )
 
 # ── 初始化 ────────────────────────────────────────────────
@@ -29,20 +29,20 @@ llm = OpenAI(
     base_url="https://api.deepseek.com"
 )
 
-milvus_client = get_milvus_client()
-ensure_mem_collection(milvus_client)
+db_client = get_db_client()
+ensure_mem_collection(db_client)
 
 # ── 工具实现 ──────────────────────────────────────────────
 
 def _search_kb(query: str, top_k: int = 3) -> str:
-    _, docs_str = search_kb_milvus(milvus_client, query, top_k)
+    _, docs_str = search_kb(db_client, query, top_k)
     return docs_str
 
 
 def _save_memory(content: str) -> str:
     mem_id = f"mem_{datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')}"
     vec = embed([content])[0]
-    milvus_client.insert(MEM_COLLECTION, [{
+    db_client.insert(MEM_COLLECTION, [{
         "id": mem_id,
         "vector": vec,
         "text": content,
@@ -52,11 +52,11 @@ def _save_memory(content: str) -> str:
 
 
 def _get_memories(query: str, top_k: int = 3) -> str:
-    stats = milvus_client.get_collection_stats(MEM_COLLECTION)
+    stats = db_client.get_collection_stats(MEM_COLLECTION)
     if stats["row_count"] == 0:
         return "暂无记忆"
     vec = embed([query])[0]
-    results = milvus_client.search(
+    results = db_client.search(
         MEM_COLLECTION, [vec],
         limit=min(top_k, stats["row_count"]),
         output_fields=["text", "created_at"]

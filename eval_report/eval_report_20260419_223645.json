@@ -1,0 +1,126 @@
+{
+  "timestamp": "2026-04-19T22:35:41.913791",
+  "eval_method": "LLM语义评测",
+  "total_questions": 8,
+  "metrics": {
+    "answer_accuracy": "3/8 (37.5%)",
+    "retrieval_accuracy": "0/8 (0.0%)",
+    "retry_rate": "13/8 (162.5%)",
+    "avg_latency_ms": 6929,
+    "min_latency_ms": 2772,
+    "max_latency_ms": 12130
+  },
+  "details": [
+    {
+      "id": "Q001",
+      "question": "出差住宿费最多报多少？",
+      "expected_answer": "国内出差住宿费不超过500元每天",
+      "actual_answer": "根据文档，差住宿费不超过 500 元每天。",
+      "answer_correct": true,
+      "judge_reason": "实际答案与标准答案在语义上一致，都明确了国内出差住宿费的每日上限是500元。",
+      "retrieval_correct": false,
+      "retry_count": 0,
+      "latency_ms": 4908,
+      "expected_topic": "报销",
+      "retrieved_topic": "sample_policy"
+    },
+    {
+      "id": "Q002",
+      "question": "工作满3年有多少天年假？",
+      "expected_answer": "工作满3年享有10天年假",
+      "actual_answer": "根据文档，员工工作满3年享有10天年假。",
+      "answer_correct": true,
+      "judge_reason": "实际答案与标准答案的语义一致，都表示工作满3年有10天年假。",
+      "retrieval_correct": false,
+      "retry_count": 0,
+      "latency_ms": 3280,
+      "expected_topic": "假期",
+      "retrieved_topic": "sample_policy"
+    },
+    {
+      "id": "Q003",
+      "question": "代码单元测试覆盖率要求是多少？",
+      "expected_answer": "单元测试覆盖率不低于80%",
+      "actual_answer": "根据提供的文档，未找到关于代码单元测试覆盖率具体要求的明确信息。",
+      "answer_correct": false,
+      "judge_reason": "实际答案未提供具体覆盖率要求，而标准答案明确要求不低于80%",
+      "retrieval_correct": false,
+      "retry_count": 3,
+      "latency_ms": 9203,
+      "expected_topic": "规范",
+      "retrieved_topic": "通用问答"
+    },
+    {
+      "id": "Q004",
+      "question": "周五下午可以发布代码吗？",
+      "expected_answer": "不可以，禁止周五下午发布",
+      "actual_answer": "根据文档，周五的工作时间将推迟1小时。如果您计划在周五上班，请在推迟1小时后开始工作。因此，周五下午的代码发布也应在推迟1小时后进行。",
+      "answer_correct": false,
+      "judge_reason": "实际答案允许在周五下午推迟后发布，而标准答案明确禁止周五下午发布。",
+      "retrieval_correct": false,
+      "retry_count": 3,
+      "latency_ms": 12130,
+      "expected_topic": "部署",
+      "retrieved_topic": "通用问答"
+    },
+    {
+      "id": "Q005",
+      "question": "绩效S级年终奖系数是多少？",
+      "expected_answer": "绩效S级系数为2.0",
+      "actual_answer": "未找到",
+      "answer_correct": false,
+      "judge_reason": "实际答案未提供任何信息，无法回答问题。",
+      "retrieval_correct": false,
+      "retry_count": 3,
+      "latency_ms": 8284,
+      "expected_topic": "绩效",
+      "retrieved_topic": "通用问答"
+    },
+    {
+      "id": "Q006",
+      "question": "餐费报销上限是多少？",
+      "expected_answer": "餐费不超过100元每天",
+      "actual_answer": "根据文档，餐费报销上限为不超过100元每天。",
+      "answer_correct": true,
+      "judge_reason": "实际答案与标准答案语义一致，都明确了餐费报销上限为每天不超过100元。",
+      "retrieval_correct": false,
+      "retry_count": 0,
+      "latency_ms": 2772,
+      "expected_topic": "报销",
+      "retrieved_topic": "sample_policy"
+    },
+    {
+      "id": "Q007",
+      "question": "生产环境发布需要谁审批？",
+      "expected_answer": "生产环境发布需要技术负责人审批",
+      "actual_answer": "未找到",
+      "answer_correct": false,
+      "judge_reason": "实际答案未提供任何信息，无法判断是否正确回答了问题。",
+      "retrieval_correct": false,
+      "retry_count": 3,
+      "latency_ms": 7678,
+      "expected_topic": "部署",
+      "retrieved_topic": "sample_policy"
+    },
+    {
+      "id": "Q008",
+      "question": "绩效C级需要做什么？",
+      "expected_answer": "绩效C级需要制定改进计划",
+      "actual_answer": "根据提供的文档，没有找到关于“绩效C级”具体需要做什么的信息。",
+      "answer_correct": false,
+      "judge_reason": "实际答案未提供有效信息，而标准答案明确指出了需要制定改进计划。",
+      "retrieval_correct": false,
+      "retry_count": 1,
+      "latency_ms": 7179,
+      "expected_topic": "绩效",
+      "retrieved_topic": "通用问答"
+    }
+  ],
+  "ragas_metrics": {
+    "total": 8,
+    "retrieval_recall": 0.0,
+    "retrieval_precision": 0.0,
+    "answer_faithfulness": 0.625,
+    "answer_relevance": 0.5
+  }
+}

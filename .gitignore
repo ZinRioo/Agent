@@ -23,6 +23,7 @@ env/
 
 # Vector database (local, large)
 chroma_db/
+faiss_db/
 
 # Claude Code local config
 .claude/

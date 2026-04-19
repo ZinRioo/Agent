@@ -1,15 +1,16 @@
 import os
+os.environ.setdefault("HF_HUB_OFFLINE", "1")  # 优先使用本地缓存，不联网检查更新
 from sentence_transformers import SentenceTransformer
-from pymilvus import DataType, MilvusClient
+from faiss_store import FaissClient
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MILVUS_PATH = os.path.join(BASE_DIR, "milvus_db.db")
+FAISS_DB_PATH = os.path.join(BASE_DIR, "faiss_db")
 KB_COLLECTION = "company_docs"
 MEM_COLLECTION = "user_memory"
 EMBED_DIM = 512
 
 _model: SentenceTransformer | None = None
-_client: MilvusClient | None = None
+_client: FaissClient | None = None
 
 
 def get_embed_model() -> SentenceTransformer:
@@ -23,29 +24,24 @@ def embed(texts: list[str]) -> list[list[float]]:
     return get_embed_model().encode(texts, normalize_embeddings=True).tolist()
 
 
-def get_milvus_client() -> MilvusClient:
+def get_db_client() -> FaissClient:
     global _client
     if _client is None:
-        _client = MilvusClient(MILVUS_PATH)
+        _client = FaissClient(FAISS_DB_PATH, default_dim=EMBED_DIM)
     return _client
 
 
-def _make_schema(client: MilvusClient) -> tuple:
-    schema = client.create_schema(auto_id=False, enable_dynamic_field=True)
-    schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=64)
-    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=EMBED_DIM)
-    index_params = client.prepare_index_params()
-    index_params.add_index("vector", metric_type="COSINE")
-    return schema, index_params
+def _make_schema(client) -> tuple:
+    """兼容 rebuild_kb.py 的调用，FAISS 不需要 schema，返回占位值。"""
+    return None, None
 
 
-def ensure_mem_collection(client: MilvusClient):
+def ensure_mem_collection(client: FaissClient):
     if not client.has_collection(MEM_COLLECTION):
-        schema, index_params = _make_schema(client)
-        client.create_collection(MEM_COLLECTION, schema=schema, index_params=index_params)
+        client.create_collection(MEM_COLLECTION)
 
 
-def search_kb_milvus(client: MilvusClient, query: str, top_k: int = 3) -> tuple:
+def search_kb(client: FaissClient, query: str, top_k: int = 3) -> tuple:
     if not client.has_collection(KB_COLLECTION):
         return [], "知识库未初始化，请先运行 rebuild_kb.py"
 

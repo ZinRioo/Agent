@@ -12,7 +12,7 @@ import re
 import json
 import math
 from openai import OpenAI
-from kb_config import get_milvus_client, embed, KB_COLLECTION
+from kb_config import get_db_client, embed, KB_COLLECTION
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -28,7 +28,7 @@ def chunk_document(doc: dict, chunk_size: int = 150, overlap: int = 30) -> list[
         overlap    : 相邻块重叠字符数（默认 30），防止语义在块边界被截断
 
     ID 格式：{doc_id}_c{chunk_index:03d}，如 "doc3_c000"
-    返回   ：可直接插入 Milvus 的 dict 列表（不含 vector 字段，由调用方补充）
+    返回   ：可直接插入知识库的 dict 列表（不含 vector 字段，由调用方补充）
     """
     text = doc["text"]
     chunks: list[dict] = []
@@ -149,13 +149,13 @@ class HybridRetriever:
         self.alpha          = alpha
         self.use_rerank     = use_rerank
         self.reranker_model = reranker_model
-        self._client        = get_milvus_client()
+        self._client        = get_db_client()
         self._docs_cache: list[dict] | None = None
 
     # ── 全量文档缓存（BM25 用）──────────────────────────────────
 
     def _all_docs(self) -> list[dict]:
-        """从 Milvus 加载全量文档，首次调用后缓存；知识库重建后需调用 reset_cache()。"""
+        """加载全量文档，首次调用后缓存；知识库重建后需调用 reset_cache()。"""
         if self._docs_cache is None:
             self._docs_cache = self._client.query(
                 KB_COLLECTION,

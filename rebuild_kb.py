@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 
-from kb_config import get_milvus_client, embed, _make_schema, KB_COLLECTION
+from kb_config import get_db_client, embed, _make_schema, KB_COLLECTION
 from loaders import load_documents_from_source
 from rag_pipeline import chunk_document
 
@@ -51,7 +51,7 @@ def load_existing_chunk_rows(client) -> list[dict]:
     return client.query(
         KB_COLLECTION,
         filter='id != ""',
-        output_fields=["id", "doc_id", "content_hash", "title", "source_path"],
+        output_fields=["id", "doc_id", "content_hash", "title", "source_path", "source_type"],
     )
 
 
@@ -68,6 +68,7 @@ def group_existing_docs(rows: list[dict]) -> dict[str, dict]:
                 "chunk_ids": [],
                 "title": row.get("title", ""),
                 "source_path": row.get("source_path", ""),
+                "source_type": row.get("source_type", ""),
             },
         )
         entry["chunk_ids"].append(row["id"])
@@ -129,7 +130,7 @@ def sanity_check(client):
 
 
 def main():
-    client = get_milvus_client()
+    client = get_db_client()
     ensure_kb_collection(client)
 
     documents = load_documents()
@@ -139,8 +140,12 @@ def main():
     existing_rows = load_existing_chunk_rows(client)
     existing_docs = group_existing_docs(existing_rows)
     current_doc_ids = {doc["id"] for doc in documents}
-    existing_doc_ids = set(existing_docs)
-    deleted_doc_ids = existing_doc_ids - current_doc_ids
+    # 只管理本地文件来源的 doc，忽略 huggingface 等其他来源，避免误删
+    file_doc_ids = {
+        doc_id for doc_id, info in existing_docs.items()
+        if info.get("source_type") == "file"
+    }
+    deleted_doc_ids = file_doc_ids - current_doc_ids
 
     new_docs, changed_docs, unchanged_docs = collect_changed_docs(documents, existing_docs)
     docs_to_upsert = new_docs + changed_docs

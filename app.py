@@ -7,6 +7,7 @@
 import os
 import json
 import time
+import inspect
 import datetime
 from openai import OpenAI
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -14,8 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from pydantic import BaseModel
 from kb_config import (
-    get_milvus_client, embed, ensure_mem_collection,
-    KB_COLLECTION, MEM_COLLECTION, search_kb_milvus
+    get_db_client, embed, ensure_mem_collection,
+    KB_COLLECTION, MEM_COLLECTION, search_kb
 )
 from evaluate import EVAL_DATASET
 from rag_pipeline import (
@@ -32,8 +33,8 @@ llm = OpenAI(
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_API_KEY = os.environ.get("APP_API_KEY", "").strip()
-milvus_client = get_milvus_client()
-ensure_mem_collection(milvus_client)
+db_client = get_db_client()
+ensure_mem_collection(db_client)
 
 # 混合检索器（全局单例，懒加载 Reranker 权重）
 hybrid_retriever = HybridRetriever(alpha=0.7, use_rerank=True)
@@ -49,19 +50,82 @@ def require_api_key(x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
+# ── 工具装饰器 ────────────────────────────────────────────
+
+_PY_TO_JSON_TYPE = {
+    str: "string", int: "integer", float: "number",
+    bool: "boolean", list: "array", dict: "object",
+}
+
+TOOLS: list = []
+TOOL_REGISTRY: dict = {}
+
+
+def tool(descriptions: dict | None = None):
+    """
+    装饰器：自动从函数签名和 docstring 生成 OpenAI Function Calling Schema，
+    并注册到全局 TOOLS 列表和 TOOL_REGISTRY 字典。
+
+    用法:
+        @tool(descriptions={"query": "检索关键词", "top_k": "返回数量"})
+        def my_func(query: str, top_k: int = 5) -> str:
+            "函数功能描述"
+            ...
+    """
+    def decorator(fn):
+        sig = inspect.signature(fn)
+        hints = fn.__annotations__
+        param_descs = descriptions or {}
+
+        properties: dict = {}
+        required: list = []
+
+        for name, param in sig.parameters.items():
+            py_type = hints.get(name, str)
+            prop: dict = {"type": _PY_TO_JSON_TYPE.get(py_type, "string")}
+            if name in param_descs:
+                prop["description"] = param_descs[name]
+            if param.default is not inspect.Parameter.empty:
+                prop["default"] = param.default
+            else:
+                required.append(name)
+            properties[name] = prop
+
+        TOOLS.append({
+            "type": "function",
+            "function": {
+                "name": fn.__name__,
+                "description": (fn.__doc__ or "").strip(),
+                "parameters": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                },
+            },
+        })
+        TOOL_REGISTRY[fn.__name__] = fn
+        return fn
+
+    return decorator
+
+
 # ── 核心功能模块 ──────────────────────────────────────────
 
 def search_kb(query: str, top_k: int = 3) -> str:
     """RAG 检索：在知识库中搜索相关文档"""
-    _, docs_str = search_kb_milvus(milvus_client, query, top_k)
+    _, docs_str = search_kb(db_client, query, top_k)
     return docs_str
 
 
+@tool(descriptions={
+    "content": "要保存的信息内容（简洁的事实陈述）",
+})
 def save_memory(content: str) -> str:
-    """保存信息到长期记忆"""
+    """将用户提供的重要个人信息保存到长期记忆，以便跨会话使用。
+适用于：用户主动告知姓名、职位、偏好、待办等需要长期记忆的信息。"""
     mem_id = f"mem_{datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')}"
     vec = embed([content])[0]
-    milvus_client.insert(MEM_COLLECTION, [{
+    db_client.insert(MEM_COLLECTION, [{
         "id": mem_id,
         "vector": vec,
         "text": content,
@@ -70,13 +134,18 @@ def save_memory(content: str) -> str:
     return content
 
 
+@tool(descriptions={
+    "query": "检索记忆的查询语句",
+    "top_k": "返回记忆条数，默认 3",
+})
 def get_memories(query: str, top_k: int = 3) -> str:
-    """从长期记忆中检索相关信息"""
-    stats = milvus_client.get_collection_stats(MEM_COLLECTION)
+    """从用户的长期记忆库中检索相关信息。
+适用于：用户询问之前说过的内容，或需要结合用户个人信息个性化回答时。"""
+    stats = db_client.get_collection_stats(MEM_COLLECTION)
     if stats["row_count"] == 0:
         return ""
     vec = embed([query])[0]
-    results = milvus_client.search(
+    results = db_client.search(
         MEM_COLLECTION, [vec],
         limit=min(top_k, stats["row_count"]),
         output_fields=["text", "created_at"]
@@ -90,150 +159,74 @@ def get_memories(query: str, top_k: int = 3) -> str:
     ])
 
 
+@tool(descriptions={
+    "query": "检索查询语句，使用关键词，不要加疑问词",
+    "top_k": "初步检索数量，默认 5",
+    "rerank_top_n": "重排后保留数量，默认 3",
+})
 def hybrid_search(query: str, top_k: int = 5, rerank_top_n: int = 3) -> list:
-    """Run the hybrid retriever and return ranked document chunks."""
+    """在知识库中执行混合检索（向量+BM25+Rerank），返回最相关的文档块。
+所有用户问题都必须先调用此工具检索，再根据结果回答。"""
     return hybrid_retriever.search(query, top_k=top_k, rerank_top_n=rerank_top_n)
 
 
-TOOL_REGISTRY = {
-    "search_kb": search_kb,
-    "save_memory": save_memory,
-    "get_memories": get_memories,
-    "hybrid_search": hybrid_search,
-}
-
-
 def call_tool(tool_name: str, **kwargs):
-    tool = TOOL_REGISTRY[tool_name]
-    return tool(**kwargs)
+    return TOOL_REGISTRY[tool_name](**kwargs)
+
+REACT_SYSTEM_PROMPT = (
+    "你是一个严格基于知识库的问答助手，只能根据知识库中的内容回答问题。\n\n"
+    "工作原则：\n"
+    "1. 任何问题都必须先调用 hybrid_search 检索知识库\n"
+    "2. 检索结果相关性不足时，换关键词最多再检索一次\n"
+    "3. 只根据检索到的文档内容作答，引用时在句尾标注 [1][2] 等编号\n"
+    "4. 知识库中没有相关内容时，直接回复：'抱歉，知识库中没有关于该问题的内容。'\n"
+    "   不得根据自身知识补充、推断或编造任何信息\n"
+    "5. 用户提供个人信息 → 调用 save_memory 保存\n"
+    "6. 用户询问之前说过的内容 → 调用 get_memories\n"
+    "7. 回答简洁，用中文"
+)
 
 
-def route_skill(user_input: str) -> str:
-    """Route the user request to a registered skill."""
-    skill_names = {skill.name for skill in list_skills()}
-    skill_options = "\n".join(
-        f"{skill.name}: {skill.description}" for skill in list_skills()
-    )
-    resp = llm.chat.completions.create(
-        model="deepseek-chat",
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "选择最合适的技能名，只返回技能名本身。\n"
-                    f"{skill_options}\n"
-                    "如果用户在问公司制度、流程、规范、报销、假期、部署、绩效等，用 kb。\n"
-                    "如果用户在提供个人信息、偏好、待办，或追问之前说过的内容，用 memory。\n"
-                    "其余开放式问题用 general。"
-                ),
-            },
-            {"role": "user", "content": user_input},
-        ],
-    )
-    skill_name = resp.choices[0].message.content.strip().lower()
-    return skill_name if skill_name in skill_names else "general"
+def _format_hybrid_results(docs: list) -> tuple[str, list]:
+    """将 hybrid_search 返回的 doc 列表格式化为 LLM 上下文字符串和 sources 列表。"""
+    if not docs:
+        return "未找到相关文档。", []
+    lines, sources = [], []
+    for i, item in enumerate(docs, 1):
+        doc = item["doc"]
+        topic = doc.get("topic", "")
+        text  = doc.get("text", "")
+        lines.append(f"[{i}]【{topic}】\n{text}")
+        sources.append({
+            "ref":         f"[{i}]",
+            "doc_id":      doc.get("doc_id", doc.get("id", "")),
+            "topic":       topic,
+            "title":       doc.get("title", ""),
+            "source_type": doc.get("source_type", ""),
+            "snippet":     text[:80],
+        })
+    return "\n\n".join(lines), sources
 
 
-def get_route(user_input: str) -> str:
-    """意图识别：判断问题路由到哪个 Agent"""
-    resp = llm.chat.completions.create(
-        model="deepseek-chat",
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "判断用户问题类型，只返回以下之一：\n"
-                    "kb：涉及公司内部政策、规范、报销、假期、部署、绩效等\n"
-                    "memory：用户提供个人信息，或询问之前说过的内容\n"
-                    "general：其他普通问题\n"
-                    "只返回一个词。"
-                )
-            },
-            {"role": "user", "content": user_input}
-        ]
-    )
-    route = resp.choices[0].message.content.strip().lower()
-    return route if route in ("kb", "memory", "general") else "general"
-
-
-def kb_answer_with_reflection(user_input: str):
-    """
-    知识库问答优化版：混合检索 + 上下文压缩 + 引用溯源 + 反思纠错
-
-    生成器 yield (event_type, content)：
-        "tool"    : 工具调用提示文字
-        "sources" : list[dict]，引用来源列表（先于 text 发出）
-        "text"    : 答案 token（批量，非逐 token，确保 sources 先到达前端）
-        "retry"   : 检索策略调整提示
-    """
-    search_query = user_input
-    max_retries  = 3
-
-    for attempt in range(max_retries):
-        if attempt > 0:
-            yield "tool", f"第{attempt+1}次检索：{search_query}"
-
-        # ── 1. 混合检索（向量 + BM25 + RRF + Rerank）──────────────
-        docs = call_tool("hybrid_search", query=search_query, top_k=5, rerank_top_n=3)
-
-        if not docs:
-            yield "text", "文档中未找到相关信息"
-            return
-
-        # ── 2. 上下文压缩（提取相关句子，降低 token 消耗）──────────
-        compressed_ctx, sources = compress_context(llm, user_input, docs)
-        if not compressed_ctx:
-            compressed_ctx = "\n".join(d["doc"]["text"] for d in docs)
-
-        # ── 3. 流式生成（带 [N] 引用标注）──────────────────────────
-        messages = build_cited_prompt(user_input, compressed_ctx)
-        stream = llm.chat.completions.create(
-            model="deepseek-chat",
-            messages=messages,
-            stream=True,
+def _execute_tool(tool_name: str, args: dict) -> tuple[str, list | None]:
+    """执行工具，返回 (result_text, sources_or_None)。"""
+    if tool_name == "hybrid_search":
+        docs = hybrid_search(
+            args.get("query", ""),
+            top_k=int(args.get("top_k", 5)),
+            rerank_top_n=int(args.get("rerank_top_n", 3)),
         )
-
-        full_answer  = ""
-        token_buffer = []
-        for chunk in stream:
-            delta = chunk.choices[0].delta.content or ""
-            if delta:
-                full_answer += delta
-                token_buffer.append(delta)
-
-        # ── 4. 反思：判断答案质量 ────────────────────────────────────
-        reflect = llm.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "评估回答质量，返回JSON（不要加```）：\n"
-                        '{"quality":"good/bad","new_query":"..."}\n'
-                        "quality=bad：回答包含'未找到'或内容不相关时。"
-                    ),
-                },
-                {"role": "user", "content": f"问：{user_input}\n答：{full_answer}"},
-            ],
-        )
-
-        try:
-            r = json.loads(reflect.choices[0].message.content)
-            if r.get("quality") == "good":
-                # 先发引用来源，再发答案文本
-                yield "sources", sources
-                yield "text", full_answer
-                return
-            search_query = r.get("new_query", user_input)
-            yield "retry", "检索策略调整中..."
-        except Exception:
-            yield "sources", sources
-            yield "text", full_answer
-            return
-
-    # 超过最大重试次数，输出最后一次结果
-    yield "sources", sources
-    yield "text", full_answer
+        return _format_hybrid_results(docs)
+    elif tool_name == "get_memories":
+        result = get_memories(args.get("query", ""), top_k=int(args.get("top_k", 3)))
+        return (result if result else "暂无相关记忆。"), None
+    elif tool_name == "save_memory":
+        content = args.get("content", "")
+        if content:
+            save_memory(content)
+            return f"已保存：{content}", None
+        return "保存失败：内容为空。", None
+    return f"未知工具：{tool_name}", None
 
 
 # ── 流式 Agent 主处理 ─────────────────────────────────────
@@ -243,198 +236,110 @@ def emit_event(event_type: str, **payload):
     return f"data: {json.dumps(body)}\n\n"
 
 
-def run_memory_skill_stream(user_input: str):
-    skill = get_skill("memory")
-    existing = call_tool("get_memories", query=user_input)
-    system = (
-        f"{skill.system_prompt}\n\n"
-        f"【已有记忆】\n{existing if existing else '暂无'}\n\n"
-        "如果用户在提供需要跨会话保留的信息，先输出“保存记忆: <内容>”。\n"
-        "如果用户是在查询之前说过的内容，直接基于记忆回答。"
-    )
-
-    stream = llm.chat.completions.create(
-        model="deepseek-chat",
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user_input},
-        ],
-        stream=True,
-    )
-
-    full_answer = ""
-    for chunk in stream:
-        delta = chunk.choices[0].delta.content or ""
-        if delta:
-            full_answer += delta
-            yield emit_event("text", content=delta)
-
-    if full_answer.startswith("保存记忆:"):
-        content = full_answer.replace("保存记忆:", "", 1).strip()
-        if content:
-            saved = call_tool("save_memory", content=content)
-            yield emit_event("tool", content=f"已保存记忆: {saved}")
-
-
-def run_general_skill_stream(user_input: str):
-    skill = get_skill("general")
-    memories = call_tool("get_memories", query=user_input)
-    system = skill.system_prompt
-    if memories:
-        system += f"\n\n【用户记忆】\n{memories}"
-
-    stream = llm.chat.completions.create(
-        model="deepseek-chat",
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user_input},
-        ],
-        stream=True,
-    )
-
-    for chunk in stream:
-        delta = chunk.choices[0].delta.content or ""
-        if delta:
-            yield emit_event("text", content=delta)
-
-
-def run_external_skill_stream(user_input: str, skill):
-    adapter = skill.adapter
-    if adapter != "mcp_stdio":
-        yield emit_event("tool", content=f"Unsupported external adapter: {adapter}")
-        yield emit_event("text", content="外部技能适配器未实现。")
-        return
-
-    config = skill.adapter_config or {}
-    tool_label = ", ".join(skill.allowed_tools) if skill.allowed_tools else "external tool"
-    yield emit_event("tool", content=f"调用外部技能: {tool_label}")
-
-    try:
-        result = call_mcp_tool(config, user_input)
-    except Exception as exc:
-        yield emit_event("tool", content=f"外部技能调用失败: {exc}")
-        yield emit_event("text", content="外部技能调用失败，请检查 MCP server 配置。")
-        return
-
-    if result:
-        yield emit_event("text", content=result)
-    else:
-        yield emit_event("text", content="外部技能未返回结果。")
-
-
 def run_agent_stream(user_input: str):
-    """完整 Agent 流程的流式生成器"""
+    """
+    ReAct Agent 主循环（streaming + Function Calling）
 
-    # 1. 意图识别
-    route = get_route(user_input)
-    route_label = {"kb": "知识库", "memory": "记忆管理", "general": "通用"}[route]
-    yield f"data: {json.dumps({'type': 'route', 'content': route_label})}\n\n"
+    Thought: LLM 推理，决定调用哪个工具
+    Action:  执行工具，拿到观察结果
+    Observation: 将结果追加到 messages，再次调用 LLM
+    ...直到 LLM 不再调用工具，输出最终答案
 
-    # 2. 知识库 Agent（混合检索 + 压缩 + 引用 + 反思纠错）
-    if route == "kb":
-        yield f"data: {json.dumps({'type': 'tool', 'content': '混合检索知识库（向量+BM25+Rerank）...'})}\n\n"
+    SSE 事件：
+      tool    - 工具调用提示
+      sources - 知识库来源（hybrid_search 后发出）
+      text    - 流式答案 token
+      done    - 结束标志
+    """
+    MAX_STEPS = 6
+    messages = [
+        {"role": "system", "content": REACT_SYSTEM_PROMPT},
+        {"role": "user",   "content": user_input},
+    ]
 
-        for event_type, content in kb_answer_with_reflection(user_input):
-            if event_type == "text":
-                yield f"data: {json.dumps({'type': 'text', 'content': content})}\n\n"
-            elif event_type == "sources":
-                # 引用溯源事件：前端可据此渲染来源面板
-                yield f"data: {json.dumps({'type': 'sources', 'sources': content})}\n\n"
-            elif event_type in ("tool", "retry"):
-                yield f"data: {json.dumps({'type': 'tool', 'content': content})}\n\n"
-
-    # 3. 记忆 Agent
-    elif route == "memory":
-        existing = get_memories(user_input)
-        system = (
-            "你负责管理用户记忆。\n"
-            f"【已有记忆】\n{existing if existing else '暂无'}\n\n"
-            "如果用户提供新信息，提取核心内容后以'保存记忆:'开头返回。"
-            "否则直接根据记忆回答。"
-        )
-
+    for _ in range(MAX_STEPS):
+        # ── Thought: 流式调用 LLM（带 tools）─────────────────────
         stream = llm.chat.completions.create(
             model="deepseek-chat",
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_input}
-            ],
-            stream=True
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+            stream=True,
         )
 
-        full_answer = ""
+        # 累积流式响应：text token 直接 yield，tool_call delta 按 index 拼接
+        tool_call_slots: dict[int, dict] = {}   # index -> {id, name, arguments}
+        assistant_text = ""
+
         for chunk in stream:
-            delta = chunk.choices[0].delta.content or ""
-            if delta:
-                full_answer += delta
-                yield f"data: {json.dumps({'type': 'text', 'content': delta})}\n\n"
+            delta = chunk.choices[0].delta
 
-        # 保存新记忆
-        if full_answer.startswith("保存记忆:"):
-            content = full_answer.replace("保存记忆:", "").strip()
-            saved = save_memory(content)
-            yield f"data: {json.dumps({'type': 'tool', 'content': f'已记住：{saved}'})}\n\n"
+            if delta.content:
+                assistant_text += delta.content
+                yield emit_event("text", content=delta.content)
 
-    # 4. 通用 Agent（注入历史记忆做个性化回答）
-    else:
-        memories = get_memories(user_input)
-        system = "你是一个通用助手，回答简洁，用中文。"
-        if memories:
-            system += f"\n\n【关于用户你知道】\n{memories}"
+            if delta.tool_calls:
+                for tc in delta.tool_calls:
+                    slot = tool_call_slots.setdefault(
+                        tc.index, {"id": "", "name": "", "arguments": ""}
+                    )
+                    if tc.id:
+                        slot["id"] = tc.id
+                    if tc.function:
+                        if tc.function.name:
+                            slot["name"] += tc.function.name
+                        if tc.function.arguments:
+                            slot["arguments"] += tc.function.arguments
 
-        stream = llm.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_input}
+        # 无工具调用 → LLM 已直接输出最终答案，退出循环
+        if not tool_call_slots:
+            break
+
+        # ── Action: 构造 assistant message 并执行每个工具 ─────────
+        ordered_slots = [slot for _, slot in sorted(tool_call_slots.items())]
+        messages.append({
+            "role": "assistant",
+            "content": assistant_text or None,
+            "tool_calls": [
+                {
+                    "id": slot["id"],
+                    "type": "function",
+                    "function": {"name": slot["name"], "arguments": slot["arguments"]},
+                }
+                for slot in ordered_slots
             ],
-            stream=True
-        )
+        })
 
-        for chunk in stream:
-            delta = chunk.choices[0].delta.content or ""
-            if delta:
-                yield f"data: {json.dumps({'type': 'text', 'content': delta})}\n\n"
+        # ── Observation: 执行工具，收集结果 ──────────────────────
+        pending_sources = []
+        for slot in ordered_slots:
+            name = slot["name"]
+            try:
+                args = json.loads(slot["arguments"]) if slot["arguments"] else {}
+            except json.JSONDecodeError:
+                args = {}
 
-    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            hint = args.get("query") or args.get("content") or ""
+            yield emit_event("tool", content=f"调用 {name}({hint!r})")
+
+            result_text, sources = _execute_tool(name, args)
+            if sources:
+                pending_sources.extend(sources)
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": slot["id"],
+                "content": result_text,
+            })
+
+        # sources 在下一轮 LLM 回答前发出，确保早于 text 到达前端
+        if pending_sources:
+            yield emit_event("sources", sources=pending_sources)
+
+    yield emit_event("done")
 
 
 # ── API 路由 ─────────────────────────────────────────────
-
-# 对话记录（内存，最多保留 100 条）
-def run_agent_stream_v2(user_input: str):
-    """Skill-based agent stream with explicit router + skill + tool stages."""
-    skill_name = route_skill(user_input)
-    skill = get_skill(skill_name)
-
-    yield emit_event("route", content=skill.label)
-    yield emit_event(
-        "skill",
-        content=skill.name,
-        tools=list(skill.allowed_tools),
-        source=skill.source,
-    )
-
-    if skill_name == "kb":
-        yield emit_event("tool", content="调用 hybrid_search 检索知识库")
-        for event_type, content in kb_answer_with_reflection(user_input):
-            if event_type == "text":
-                yield emit_event("text", content=content)
-            elif event_type == "sources":
-                yield emit_event("sources", sources=content)
-            elif event_type in ("tool", "retry"):
-                yield emit_event("tool", content=content)
-    elif skill_name == "memory":
-        for event in run_memory_skill_stream(user_input):
-            yield event
-    elif skill.source == "external":
-        for event in run_external_skill_stream(user_input, skill):
-            yield event
-    else:
-        for event in run_general_skill_stream(user_input):
-            yield event
-
-    yield emit_event("done")
 
 
 chat_log: list = []
@@ -460,7 +365,7 @@ async def index():
 @app.post("/chat")
 async def chat(req: ChatRequest, _: None = Depends(require_api_key)):
     return StreamingResponse(
-        run_agent_stream_v2(req.message),
+        run_agent_stream(req.message),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     )
@@ -494,10 +399,10 @@ async def clear_chat_logs(_: None = Depends(require_api_key)):
 
 @app.get("/memories")
 async def list_memories(_: None = Depends(require_api_key)):
-    stats = milvus_client.get_collection_stats(MEM_COLLECTION)
+    stats = db_client.get_collection_stats(MEM_COLLECTION)
     if stats["row_count"] == 0:
         return JSONResponse({"memories": []})
-    results = milvus_client.query(
+    results = db_client.query(
         MEM_COLLECTION, filter='id != ""',
         output_fields=["id", "text", "created_at"]
     )
@@ -510,17 +415,17 @@ async def list_memories(_: None = Depends(require_api_key)):
 
 @app.delete("/memories")
 async def clear_memories(_: None = Depends(require_api_key)):
-    results = milvus_client.query(MEM_COLLECTION, filter='id != ""', output_fields=["id"])
+    results = db_client.query(MEM_COLLECTION, filter='id != ""', output_fields=["id"])
     ids = [r["id"] for r in results]
     if ids:
-        milvus_client.delete(MEM_COLLECTION, ids=ids)
+        db_client.delete(MEM_COLLECTION, ids=ids)
     return JSONResponse({"status": "cleared"})
 
 
 @app.get("/health")
 async def health():
-    kb_ready = milvus_client.has_collection(KB_COLLECTION)
-    mem_count = milvus_client.get_collection_stats(MEM_COLLECTION)["row_count"]
+    kb_ready = db_client.has_collection(KB_COLLECTION)
+    mem_count = db_client.get_collection_stats(MEM_COLLECTION)["row_count"]
     return JSONResponse({
         "status": "ok",
         "kb_ready": kb_ready,
@@ -657,7 +562,7 @@ def _eval_one_stream(item: dict):
 
 def run_evaluation_stream():
     """逐题评测，每题完成后立即 yield SSE 事件（含 RAGAS 四维指标）"""
-    if not milvus_client.has_collection(KB_COLLECTION):
+    if not db_client.has_collection(KB_COLLECTION):
         yield f"data: {json.dumps({'type': 'error', 'content': '知识库未初始化，请先运行 rebuild_kb.py'})}\n\n"
         return
 

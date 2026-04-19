@@ -1,304 +1,304 @@
 """
-企业智能知识库 - 自动评测模块
-评测维度：
-  1. 答案准确率：LLM 语义判断（非关键词匹配）
-  2. 检索准确率：是否命中正确文档
-  3. 响应延迟：端到端耗时
-  4. 重试率：反思机制触发比例
+RAG 自动评测：LLM 从知识库中采样文档 → 生成问题 → 检索回答 → 评分
+
+流程：
+  1. 从 FAISS 随机采样 N 个文档块
+  2. LLM 根据每块内容生成一个问题（保证知识库里有答案）
+  3. 用 hybrid_search 检索并生成回答
+  4. 评测四个维度：检索命中率 / 答案忠实度 / 答案相关性 / 拒绝准确率
+  5. 统计 token 消耗和响应延迟
 
 运行：python evaluate.py
+可选参数：python evaluate.py --n 30 --no-rerank
 """
-import os
-import sys
-import json
-import time
+from __future__ import annotations
+
+import argparse
 import datetime
+import json
+import os
+import random
+import time
+
 from openai import OpenAI
-from kb_config import get_milvus_client, search_kb_milvus, KB_COLLECTION
+
+from kb_config import get_db_client, KB_COLLECTION
+from rag_pipeline import HybridRetriever
 
 llm = OpenAI(
     api_key=os.environ.get("DEEPSEEK_API_KEY"),
-    base_url="https://api.deepseek.com"
+    base_url="https://api.deepseek.com",
 )
 
-milvus_client = get_milvus_client()
-kb_ready = milvus_client.has_collection(KB_COLLECTION)
+
+# ═══════════════════════════════════════════════════════════
+# 1. 采样知识库文档
+# ═══════════════════════════════════════════════════════════
+
+def sample_docs(n: int) -> list[dict]:
+    """从 FAISS 随机采样 n 个文档块（过滤太短的）。"""
+    client = get_db_client()
+    all_docs = client.query(KB_COLLECTION, output_fields=["id", "doc_id", "text", "topic", "source_path"])
+    eligible = [d for d in all_docs if len(d.get("text", "")) >= 30]
+    return random.sample(eligible, min(n, len(eligible)))
 
 
-# ── 评测数据集 ────────────────────────────────────────────
-# relevant_doc_ids: 该题应命中的父文档 ID，用于计算检索召回率和精确率
-EVAL_DATASET = [
-    {
-        "id": "Q001",
-        "question": "出差住宿费最多报多少？",
-        "expected_answer": "国内出差住宿费不超过500元每天",
-        "expected_topic": "报销",
-        "relevant_doc_ids": ["doc1"],
-    },
-    {
-        "id": "Q002",
-        "question": "工作满3年有多少天年假？",
-        "expected_answer": "工作满3年享有10天年假",
-        "expected_topic": "假期",
-        "relevant_doc_ids": ["doc2"],
-    },
-    {
-        "id": "Q003",
-        "question": "代码单元测试覆盖率要求是多少？",
-        "expected_answer": "单元测试覆盖率不低于80%",
-        "expected_topic": "规范",
-        "relevant_doc_ids": ["doc3"],
-    },
-    {
-        "id": "Q004",
-        "question": "周五下午可以发布代码吗？",
-        "expected_answer": "不可以，禁止周五下午发布",
-        "expected_topic": "部署",
-        "relevant_doc_ids": ["doc4"],
-    },
-    {
-        "id": "Q005",
-        "question": "绩效S级年终奖系数是多少？",
-        "expected_answer": "绩效S级系数为2.0",
-        "expected_topic": "绩效",
-        "relevant_doc_ids": ["doc5"],
-    },
-    {
-        "id": "Q006",
-        "question": "餐费报销上限是多少？",
-        "expected_answer": "餐费不超过100元每天",
-        "expected_topic": "报销",
-        "relevant_doc_ids": ["doc1"],
-    },
-    {
-        "id": "Q007",
-        "question": "生产环境发布需要谁审批？",
-        "expected_answer": "生产环境发布需要技术负责人审批",
-        "expected_topic": "部署",
-        "relevant_doc_ids": ["doc4"],
-    },
-    {
-        "id": "Q008",
-        "question": "绩效C级需要做什么？",
-        "expected_answer": "绩效C级需要制定改进计划",
-        "expected_topic": "绩效",
-        "relevant_doc_ids": ["doc5"],
-    },
-]
+# ═══════════════════════════════════════════════════════════
+# 2. LLM 生成问题
+# ═══════════════════════════════════════════════════════════
 
-
-# ── LLM 语义评测 ──────────────────────────────────────────
-def llm_judge(question: str, expected: str, actual: str) -> dict:
-    """用 LLM 判断实际答案语义是否正确，返回 {"correct": bool, "reason": str}"""
+def generate_question(doc_text: str) -> tuple[str, int]:
+    """根据文档内容生成一个可以被该文档回答的问题，返回 (question, tokens_used)。"""
     resp = llm.chat.completions.create(
         model="deepseek-chat",
         messages=[
             {
                 "role": "system",
                 "content": (
-                    "你是一个客观的评测员，判断实际答案是否正确回答了问题。\n"
-                    "判断标准：语义正确即可，不要求措辞完全一致。\n"
-                    "只返回JSON（不要加```）：\n"
-                    '{"correct": true/false, "reason": "一句话说明"}'
-                )
+                    "根据给定文档内容，生成一个自然的中文问题，要求：\n"
+                    "1. 问题的答案必须能从文档中找到\n"
+                    "2. 问题要具体，不要问'这篇文章讲了什么'\n"
+                    "3. 只输出问题本身，不要加任何解释"
+                ),
+            },
+            {"role": "user", "content": f"文档内容：\n{doc_text[:600]}"},
+        ],
+        max_tokens=80,
+    )
+    question = resp.choices[0].message.content.strip()
+    tokens = resp.usage.total_tokens if resp.usage else 0
+    return question, tokens
+
+
+# ═══════════════════════════════════════════════════════════
+# 3. 检索 + 生成回答
+# ═══════════════════════════════════════════════════════════
+
+def ask(retriever: HybridRetriever, question: str) -> tuple[str, list[dict], int, int]:
+    """
+    检索并生成回答。
+    返回：(answer, retrieved_docs, tokens_used, latency_ms)
+    """
+    start = time.time()
+
+    docs = retriever.search(question, top_k=5, rerank_top_n=3)
+    context = "\n\n".join(
+        f"[{i+1}]【{d['doc'].get('topic','')}】\n{d['doc']['text']}"
+        for i, d in enumerate(docs)
+    )
+
+    resp = llm.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "只根据以下文档回答问题，引用时标注 [N] 编号。\n"
+                    "若文档中没有相关内容，回复：'抱歉，知识库中没有关于该问题的内容。'\n\n"
+                    f"【文档】\n{context}"
+                ),
+            },
+            {"role": "user", "content": question},
+        ],
+        max_tokens=300,
+    )
+
+    answer = resp.choices[0].message.content.strip()
+    tokens = resp.usage.total_tokens if resp.usage else 0
+    latency_ms = round((time.time() - start) * 1000)
+
+    return answer, docs, tokens, latency_ms
+
+
+# ═══════════════════════════════════════════════════════════
+# 4. 评分
+# ═══════════════════════════════════════════════════════════
+
+def score(question: str, source_text: str, answer: str, retrieved_docs: list[dict]) -> tuple[dict, int]:
+    """
+    一次 LLM 调用同时评估三个维度，返回 (scores_dict, tokens_used)。
+
+    - hit        : 检索结果中是否包含原始文档的内容
+    - faithfulness: 答案是否完全来自检索文档（无幻觉）
+    - relevance  : 答案是否切题
+    """
+    retrieved_texts = "\n---\n".join(d["doc"]["text"] for d in retrieved_docs)
+
+    resp = llm.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "你是 RAG 评测员，评估以下三个维度，只返回 JSON（不加```）：\n"
+                    "{\n"
+                    '  "hit": true/false,          // 检索结果中是否包含了原始文档的核心内容\n'
+                    '  "faithfulness": 0.0~1.0,    // 答案内容是否完全来自检索文档，无编造\n'
+                    '  "relevance": 0.0~1.0,       // 答案是否直接回答了问题\n'
+                    '  "reason": "一句话说明"\n'
+                    "}"
+                ),
             },
             {
                 "role": "user",
                 "content": (
-                    f"问题：{question}\n"
-                    f"标准答案：{expected}\n"
-                    f"实际答案：{actual}"
-                )
-            }
-        ]
+                    f"原始文档：\n{source_text[:400]}\n\n"
+                    f"问题：{question}\n\n"
+                    f"检索到的文档：\n{retrieved_texts[:800]}\n\n"
+                    f"生成的答案：\n{answer}"
+                ),
+            },
+        ],
+        max_tokens=200,
     )
+
+    tokens = resp.usage.total_tokens if resp.usage else 0
     try:
-        return json.loads(resp.choices[0].message.content)
+        result = json.loads(resp.choices[0].message.content)
+        return {
+            "hit":          bool(result.get("hit", False)),
+            "faithfulness": round(float(result.get("faithfulness", 0)), 3),
+            "relevance":    round(float(result.get("relevance", 0)), 3),
+            "reason":       result.get("reason", ""),
+        }, tokens
     except Exception:
-        return {"correct": False, "reason": "解析失败"}
+        return {"hit": False, "faithfulness": 0.0, "relevance": 0.0, "reason": "解析失败"}, tokens
 
 
-# ── 带反思的 RAG 问答（被测函数）────────────────────────────
-def ask_with_reflection(question: str) -> dict:
-    start = time.time()
-    search_query = question
-    retry_count = 0
-    retrieved_topic = "无"
-    answer = ""
+# ═══════════════════════════════════════════════════════════
+# 5. 单题完整流程
+# ═══════════════════════════════════════════════════════════
 
-    for _ in range(3):
-        hits, docs = search_kb_milvus(milvus_client, search_query, top_k=2)
-        retrieved_topic = hits[0]["entity"]["topic"] if hits else "无"
+def evaluate_one(doc: dict, retriever: HybridRetriever, idx: int, total: int) -> dict:
+    print(f"  [{idx}/{total}] 生成问题...", end=" ", flush=True)
 
-        resp = llm.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {
-                    "role": "system",
-                    "content": f"只根据文档回答，没有答案说'未找到'。\n【文档】\n{docs}"
-                },
-                {"role": "user", "content": question}
-            ]
-        )
-        answer = resp.choices[0].message.content
+    question, t1 = generate_question(doc["text"])
+    answer, retrieved_docs, t2, latency_ms = ask(retriever, question)
+    scores, t3 = score(question, doc["text"], answer, retrieved_docs)
 
-        reflect = llm.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {
-                    "role": "system",
-                    "content": '评估回答质量，返回JSON（不要加```）：{"quality":"good/bad","new_query":"..."}'
-                },
-                {"role": "user", "content": f"问：{question}\n答：{answer}"}
-            ]
-        )
-        try:
-            r = json.loads(reflect.choices[0].message.content)
-            if r.get("quality") == "good":
-                break
-            search_query = r.get("new_query", question)
-            retry_count += 1
-        except Exception:
-            break
+    total_tokens = t1 + t2 + t3
+    refused = "知识库中没有" in answer
+
+    print(
+        f"hit={'✓' if scores['hit'] else '✗'}  "
+        f"faith={scores['faithfulness']:.2f}  "
+        f"rel={scores['relevance']:.2f}  "
+        f"{latency_ms}ms  {total_tokens}tok"
+    )
 
     return {
-        "answer": answer,
-        "retrieved_topic": retrieved_topic,
-        "retry_count": retry_count,
-        "latency_ms": round((time.time() - start) * 1000)
+        "doc_id":       doc.get("doc_id", doc["id"]),
+        "source_text":  doc["text"][:100],
+        "question":     question,
+        "answer":       answer[:200],
+        "hit":          scores["hit"],
+        "faithfulness": scores["faithfulness"],
+        "relevance":    scores["relevance"],
+        "refused":      refused,
+        "reason":       scores["reason"],
+        "latency_ms":   latency_ms,
+        "total_tokens": total_tokens,
     }
 
 
-# ── 单题评测 ──────────────────────────────────────────────
-def evaluate_one(item: dict) -> dict:
-    print(f"  评测 {item['id']}: {item['question'][:25]}...")
+# ═══════════════════════════════════════════════════════════
+# 6. 汇总报告
+# ═══════════════════════════════════════════════════════════
 
-    result = ask_with_reflection(item["question"])
-    judge = llm_judge(item["question"], item["expected_answer"], result["answer"])
-    retrieval_correct = result["retrieved_topic"] == item["expected_topic"]
+def report(results: list[dict], use_rerank: bool) -> dict:
+    n = len(results)
+    hit_rate      = sum(r["hit"] for r in results) / n
+    faithfulness  = sum(r["faithfulness"] for r in results) / n
+    relevance     = sum(r["relevance"] for r in results) / n
+    refuse_rate   = sum(r["refused"] for r in results) / n
+    avg_latency   = round(sum(r["latency_ms"] for r in results) / n)
+    total_tokens  = sum(r["total_tokens"] for r in results)
+    avg_tokens    = round(total_tokens / n)
 
-    status_ans = "✓" if judge["correct"] else "✗"
-    status_ret = "✓" if retrieval_correct else "✗"
-    print(f"    答案{status_ans} 检索{status_ret} 重试{result['retry_count']}次 "
-          f"{result['latency_ms']}ms | {judge['reason'][:40]}")
-
-    return {
-        "id": item["id"],
-        "question": item["question"],
-        "expected_answer": item["expected_answer"],
-        "actual_answer": result["answer"][:200],
-        "answer_correct": judge["correct"],
-        "judge_reason": judge["reason"],
-        "retrieval_correct": retrieval_correct,
-        "retry_count": result["retry_count"],
-        "latency_ms": result["latency_ms"],
-        "expected_topic": item["expected_topic"],
-        "retrieved_topic": result["retrieved_topic"],
-    }
-
-
-# ── 生成报告 ──────────────────────────────────────────────
-def generate_report(results: list) -> dict:
-    total             = len(results)
-    answer_correct    = sum(1 for r in results if r["answer_correct"])
-    retrieval_correct = sum(1 for r in results if r["retrieval_correct"])
-    total_retries     = sum(r["retry_count"] for r in results)
-    latencies         = [r["latency_ms"] for r in results]
-
-    return {
-        "timestamp": datetime.datetime.now().isoformat(),
-        "eval_method": "LLM语义评测",
-        "total_questions": total,
+    summary = {
+        "timestamp":      datetime.datetime.now().isoformat(),
+        "num_questions":  n,
+        "use_rerank":     use_rerank,
         "metrics": {
-            "answer_accuracy":    f"{answer_correct}/{total} ({answer_correct/total*100:.1f}%)",
-            "retrieval_accuracy": f"{retrieval_correct}/{total} ({retrieval_correct/total*100:.1f}%)",
-            "retry_rate":         f"{total_retries}/{total} ({total_retries/total*100:.1f}%)",
-            "avg_latency_ms":     round(sum(latencies) / total),
-            "min_latency_ms":     min(latencies),
-            "max_latency_ms":     max(latencies),
+            "hit_rate":         f"{hit_rate:.1%}",
+            "faithfulness":     f"{faithfulness:.3f}",
+            "relevance":        f"{relevance:.3f}",
+            "refuse_rate":      f"{refuse_rate:.1%}",
+            "avg_latency_ms":   avg_latency,
+            "total_tokens":     total_tokens,
+            "avg_tokens_per_q": avg_tokens,
         },
-        "details": results
+        "details": results,
     }
 
-
-def print_report(report: dict):
-    m = report["metrics"]
-    print("\n" + "=" * 52)
-    print("  评测报告（LLM 语义评测）")
-    print("=" * 52)
-    print(f"  评测时间:     {report['timestamp'][:19]}")
-    print(f"  评测方式:     {report['eval_method']}")
-    print(f"  评测题数:     {report['total_questions']} 题")
+    print("\n" + "=" * 54)
+    print("  评测报告")
+    print("=" * 54)
+    print(f"  题数:          {n} 题（自动生成）")
+    print(f"  Rerank:        {'开启' if use_rerank else '关闭'}")
     print()
-    print(f"  答案准确率:   {m['answer_accuracy']}")
-    print(f"  检索准确率:   {m['retrieval_accuracy']}")
-    print(f"  反思触发率:   {m['retry_rate']}")
+    print(f"  检索命中率:    {hit_rate:.1%}    （原始文档被检索到的比例）")
+    print(f"  答案忠实度:    {faithfulness:.3f}  （无幻觉程度，1.0 最好）")
+    print(f"  答案相关性:    {relevance:.3f}  （切题程度，1.0 最好）")
+    print(f"  错误拒绝率:    {refuse_rate:.1%}    （有答案却说没有，越低越好）")
     print()
-    print(f"  平均响应延迟: {m['avg_latency_ms']} ms")
-    print(f"  最快响应:     {m['min_latency_ms']} ms")
-    print(f"  最慢响应:     {m['max_latency_ms']} ms")
-    print("=" * 52)
+    print(f"  平均延迟:      {avg_latency} ms")
+    print(f"  总 Token 消耗: {total_tokens}")
+    print(f"  平均每题 Token:{avg_tokens}")
+    print("=" * 54)
 
-    failed = [r for r in report["details"] if not r["answer_correct"]]
-    if failed:
-        print(f"\n  答案有误的题（{len(failed)} 题）:")
-        for r in failed:
-            print(f"  [{r['id']}] {r['question']}")
-            print(f"       标准答案: {r['expected_answer']}")
-            print(f"       实际答案: {r['actual_answer'][:80]}...")
-            print(f"       原因:     {r['judge_reason']}")
-    else:
-        print("\n  所有题目答案正确！")
+    bad = [r for r in results if not r["hit"] or r["faithfulness"] < 0.5]
+    if bad:
+        print(f"\n  需关注的题目（{len(bad)} 题）:")
+        for r in bad:
+            print(f"  Q: {r['question']}")
+            print(f"     hit={r['hit']}  faith={r['faithfulness']}  {r['reason']}")
+
+    return summary
 
 
-# ── 主程序 ────────────────────────────────────────────────
-if __name__ == "__main__":
-    if not kb_ready:
-        print("知识库未初始化，请先运行 rebuild_kb.py")
-        sys.exit(1)
+# ═══════════════════════════════════════════════════════════
+# 主程序
+# ═══════════════════════════════════════════════════════════
 
-    # ── 传统评测（向量检索 + LLM 语义评分）────────────────────
-    print(f"开始传统评测，共 {len(EVAL_DATASET)} 题（LLM 语义评测）...")
-    print("-" * 52)
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--n",         type=int,  default=20,   help="评测题数（默认 20）")
+    parser.add_argument("--no-rerank", action="store_true",     help="关闭 Rerank（更快）")
+    parser.add_argument("--seed",      type=int,  default=42,   help="随机种子")
+    args = parser.parse_args()
 
-    results = [evaluate_one(item) for item in EVAL_DATASET]
-    report  = generate_report(results)
-    print_report(report)
+    random.seed(args.seed)
+    use_rerank = not args.no_rerank
 
-    # ── RAGAS 四维评测（混合检索 + 召回率/精确率/忠实度/相关性）──
-    print("\n" + "=" * 52)
-    print("  RAGAS 四维评测（混合检索 + 上下文压缩）")
-    print("=" * 52)
-    print("  ① 检索召回率  (Retrieval Recall)")
-    print("  ② 检索精确率  (Retrieval Precision)")
-    print("  ③ 答案忠实度  (Answer Faithfulness) — 无幻觉")
-    print("  ④ 答案相关性  (Answer Relevance)   — 切题程度")
-    print("-" * 52)
+    client = get_db_client()
+    if not client.has_collection(KB_COLLECTION):
+        print("知识库未初始化，请先运行 rebuild_kb.py 或 import_belle.py")
+        return
 
-    from rag_pipeline import HybridRetriever, RAGEvaluator
+    stats = client.get_collection_stats(KB_COLLECTION)
+    print(f"知识库共 {stats['row_count']} 条，随机采样 {args.n} 题评测")
+    print(f"Rerank: {'开启' if use_rerank else '关闭（--no-rerank）'}")
+    print("-" * 54)
 
-    retriever = HybridRetriever(alpha=0.7, use_rerank=True)
-    evaluator = RAGEvaluator(llm)
-    ragas     = evaluator.evaluate_dataset(EVAL_DATASET, retriever, llm)
+    retriever = HybridRetriever(alpha=0.7, use_rerank=use_rerank)
+    docs = sample_docs(args.n)
 
-    if ragas:
-        print("\n── RAGAS 汇总 ──────────────────────────────────────")
-        print(f"  检索召回率  (Recall)      : {ragas['retrieval_recall']:.4f}"
-              f"  ({ragas['retrieval_recall']*100:.1f}%)")
-        print(f"  检索精确率  (Precision)   : {ragas['retrieval_precision']:.4f}"
-              f"  ({ragas['retrieval_precision']*100:.1f}%)")
-        print(f"  答案忠实度  (Faithfulness): {ragas['answer_faithfulness']:.4f}"
-              f"  ({ragas['answer_faithfulness']*100:.1f}%)")
-        print(f"  答案相关性  (Relevance)   : {ragas['answer_relevance']:.4f}"
-              f"  ({ragas['answer_relevance']*100:.1f}%)")
-        print("=" * 52)
+    results = []
+    for i, doc in enumerate(docs, 1):
+        result = evaluate_one(doc, retriever, i, args.n)
+        results.append(result)
 
-        report["ragas_metrics"] = {
-            k: v for k, v in ragas.items() if k != "details"
-        }
+    summary = report(results, use_rerank)
 
-    # 保存合并报告
-    path = f"eval_report_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    os.makedirs("eval_report", exist_ok=True)
+    folder = "eval_report"
+    filename = f"eval_report_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    path = os.path.join(folder, filename)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
+        json.dump(summary, f, ensure_ascii=False, indent=2)
     print(f"\n  报告已保存: {path}")
+
+
+if __name__ == "__main__":
+    main()
