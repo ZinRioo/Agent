@@ -54,3 +54,6 @@ outputs/
 
 # Git worktrees
 .worktrees/
+
+# API Keys (auto-generated, contains secrets)
+api_keys.json
