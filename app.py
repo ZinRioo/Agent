@@ -10,13 +10,12 @@ import time
 import inspect
 import datetime
 from openai import OpenAI
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from pydantic import BaseModel
 from kb_config import (
-    get_db_client, embed, ensure_mem_collection,
-    get_mem_collection, KB_COLLECTION, search_kb
+    get_db_client, embed, get_mem_collection, KB_COLLECTION, search_kb
 )
 from auth import (
     require_auth, require_admin, init_keys,
@@ -399,11 +398,9 @@ async def clear_memories(_: dict = Depends(require_auth)):
 @app.get("/health")
 async def health():
     kb_ready = db_client.has_collection(KB_COLLECTION)
-    mem_count = db_client.get_collection_stats(get_mem_collection("default"))["row_count"]
     return JSONResponse({
         "status": "ok",
         "kb_ready": kb_ready,
-        "memory_count": mem_count
     })
 
 
