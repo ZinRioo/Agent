@@ -364,6 +364,14 @@ class CreateKeyRequest(BaseModel):
     user_id: str = Field(..., min_length=1)
     role: str = "user"
 
+    @field_validator("user_id")
+    @classmethod
+    def user_id_must_be_valid(cls, v: str) -> str:
+        import re
+        if not re.match(r'^[a-zA-Z0-9_-]+$', v):
+            raise ValueError("user_id 只允许字母、数字、下划线和连字符")
+        return v
+
     @field_validator("role")
     @classmethod
     def role_must_be_valid(cls, v: str) -> str:
