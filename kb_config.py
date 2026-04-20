@@ -6,7 +6,6 @@ from faiss_store import FaissClient
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FAISS_DB_PATH = os.path.join(BASE_DIR, "faiss_db")
 KB_COLLECTION = "company_docs"
-MEM_COLLECTION = "user_memory"
 EMBED_DIM = 512
 
 _model: SentenceTransformer | None = None
@@ -36,9 +35,16 @@ def _make_schema(client) -> tuple:
     return None, None
 
 
-def ensure_mem_collection(client: FaissClient):
-    if not client.has_collection(MEM_COLLECTION):
-        client.create_collection(MEM_COLLECTION)
+def get_mem_collection(user_id: str) -> str:
+    """返回用户专属 memory collection 名称，如 mem_alice。"""
+    return f"mem_{user_id}"
+
+
+def ensure_mem_collection(client: FaissClient, user_id: str) -> None:
+    """如果用户的 memory collection 不存在则创建。"""
+    col = get_mem_collection(user_id)
+    if not client.has_collection(col):
+        client.create_collection(col)
 
 
 def search_kb(client: FaissClient, query: str, top_k: int = 3) -> tuple:

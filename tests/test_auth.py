@@ -41,3 +41,9 @@ def test_init_keys_noop_when_keys_exist(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert len(auth.load_keys()) == 1
+
+
+def test_get_mem_collection():
+    from kb_config import get_mem_collection
+    assert get_mem_collection("alice") == "mem_alice"
+    assert get_mem_collection("bob") == "mem_bob"
