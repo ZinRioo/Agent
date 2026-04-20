@@ -42,7 +42,7 @@ def create_key(user_id: str, role: str = "user") -> str:
     keys[new_key] = {
         "user_id": user_id,
         "role": role,
-        "created_at": datetime.datetime.now().isoformat(),
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     save_keys(keys)
     return new_key
