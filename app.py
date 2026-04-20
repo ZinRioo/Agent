@@ -218,13 +218,14 @@ def _execute_tool(tool_name: str, args: dict, user_id: str) -> tuple[str, list |
             return "保存失败：内容为空。", None
         ensure_mem_collection(db_client, user_id)
         mem_col = get_mem_collection(user_id)
-        mem_id = f"mem_{datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')}"
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        mem_id = f"mem_{now_utc.strftime('%Y%m%d%H%M%S%f')}"
         vec = embed([content])[0]
         db_client.insert(mem_col, [{
             "id": mem_id,
             "vector": vec,
             "text": content,
-            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "created_at": now_utc.isoformat(),
         }])
         return f"已保存：{content}", None
 
