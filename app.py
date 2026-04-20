@@ -13,7 +13,7 @@ from openai import OpenAI
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from kb_config import (
     get_db_client, embed, ensure_mem_collection,
     get_mem_collection, KB_COLLECTION, search_kb
@@ -361,8 +361,15 @@ class EvalRequest(BaseModel):
 
 
 class CreateKeyRequest(BaseModel):
-    user_id: str
+    user_id: str = Field(..., min_length=1)
     role: str = "user"
+
+    @field_validator("role")
+    @classmethod
+    def role_must_be_valid(cls, v: str) -> str:
+        if v not in ("admin", "user"):
+            raise ValueError("role must be 'admin' or 'user'")
+        return v
 
 
 @app.get("/")
@@ -478,7 +485,7 @@ async def admin_create_key(req: CreateKeyRequest, _: dict = Depends(require_admi
 async def admin_delete_key(
     key: str,
     _: dict = Depends(require_admin),
-    x_api_key: str = Header(...),
+    x_api_key: str = Header(...),   # 重新读取以检测自删除
 ):
     """删除指定 key；不允许删除自身当前使用的 key。"""
     if key == x_api_key:
