@@ -51,3 +51,6 @@ milvus_db.db
 
 # Training outputs
 outputs/
+
+# Git worktrees
+.worktrees/
