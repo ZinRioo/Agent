@@ -10,7 +10,7 @@ import time
 import inspect
 import datetime
 from openai import OpenAI
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from pydantic import BaseModel
@@ -360,6 +360,11 @@ class EvalRequest(BaseModel):
     items: list = []             # custom 模式：[{question, answer, route}]
 
 
+class CreateKeyRequest(BaseModel):
+    user_id: str
+    role: str = "user"
+
+
 @app.get("/")
 async def index():
     return FileResponse(os.path.join(BASE_DIR, "static", "index.html"))
@@ -441,6 +446,46 @@ async def health():
 @app.get("/auth-status")
 async def auth_status():
     return JSONResponse({"enabled": True})
+
+
+# ── Admin: Key 管理 ───────────────────────────────────────
+
+@app.get("/admin/keys")
+async def admin_list_keys(_: dict = Depends(require_admin)):
+    """列出所有 key（只显示前 8 位，保护完整 key 不暴露）。"""
+    keys = load_keys()
+    return JSONResponse({
+        "keys": [
+            {
+                "key_preview": k[:8] + "****",
+                "user_id": v["user_id"],
+                "role": v["role"],
+                "created_at": v["created_at"],
+            }
+            for k, v in keys.items()
+        ]
+    })
+
+
+@app.post("/admin/keys")
+async def admin_create_key(req: CreateKeyRequest, _: dict = Depends(require_admin)):
+    """创建新 key，返回完整 key（仅此一次）。"""
+    new_key = create_key(req.user_id, req.role)
+    return JSONResponse({"key": new_key, "user_id": req.user_id, "role": req.role})
+
+
+@app.delete("/admin/keys/{key}")
+async def admin_delete_key(
+    key: str,
+    _: dict = Depends(require_admin),
+    x_api_key: str = Header(...),
+):
+    """删除指定 key；不允许删除自身当前使用的 key。"""
+    if key == x_api_key:
+        raise HTTPException(status_code=400, detail="Cannot delete your own key")
+    if not delete_key(key):
+        raise HTTPException(status_code=404, detail="Key not found")
+    return JSONResponse({"status": "deleted"})
 
 
 @app.get("/skills")
