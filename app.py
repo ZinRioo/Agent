@@ -15,7 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from pydantic import BaseModel
 from kb_config import (
-    get_db_client, embed, get_mem_collection, KB_COLLECTION, search_kb
+    get_db_client, embed, ensure_mem_collection,
+    get_mem_collection, KB_COLLECTION, search_kb
 )
 from auth import (
     require_auth, require_admin, init_keys,
@@ -181,7 +182,7 @@ def _format_hybrid_results(docs: list) -> tuple[str, list]:
     return "\n\n".join(lines), sources
 
 
-def _execute_tool(tool_name: str, args: dict) -> tuple[str, list | None]:
+def _execute_tool(tool_name: str, args: dict, user_id: str) -> tuple[str, list | None]:
     """执行工具，返回 (result_text, sources_or_None)。"""
     if tool_name == "hybrid_search":
         docs = hybrid_search(
@@ -190,15 +191,43 @@ def _execute_tool(tool_name: str, args: dict) -> tuple[str, list | None]:
             rerank_top_n=int(args.get("rerank_top_n", 3)),
         )
         return _format_hybrid_results(docs)
+
     elif tool_name == "get_memories":
-        result = get_memories(args.get("query", ""), top_k=int(args.get("top_k", 3)))
-        return (result if result else "暂无相关记忆。"), None
+        ensure_mem_collection(db_client, user_id)
+        mem_col = get_mem_collection(user_id)
+        stats = db_client.get_collection_stats(mem_col)
+        if stats["row_count"] == 0:
+            return "暂无相关记忆。", None
+        vec = embed([args.get("query", "")])[0]
+        results = db_client.search(
+            mem_col, [vec],
+            limit=min(int(args.get("top_k", 3)), stats["row_count"]),
+            output_fields=["text", "created_at"],
+        )
+        hits = results[0] if results else []
+        if not hits:
+            return "暂无相关记忆。", None
+        return "\n".join(
+            f"[{h['entity']['created_at'][:10]}] {h['entity']['text']}"
+            for h in hits
+        ), None
+
     elif tool_name == "save_memory":
         content = args.get("content", "")
-        if content:
-            save_memory(content)
-            return f"已保存：{content}", None
-        return "保存失败：内容为空。", None
+        if not content:
+            return "保存失败：内容为空。", None
+        ensure_mem_collection(db_client, user_id)
+        mem_col = get_mem_collection(user_id)
+        mem_id = f"mem_{datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')}"
+        vec = embed([content])[0]
+        db_client.insert(mem_col, [{
+            "id": mem_id,
+            "vector": vec,
+            "text": content,
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }])
+        return f"已保存：{content}", None
+
     return f"未知工具：{tool_name}", None
 
 
@@ -209,7 +238,7 @@ def emit_event(event_type: str, **payload):
     return f"data: {json.dumps(body)}\n\n"
 
 
-def run_agent_stream(user_input: str):
+def run_agent_stream(user_input: str, user_id: str):
     """
     ReAct Agent 主循环（streaming + Function Calling）
 
@@ -295,7 +324,7 @@ def run_agent_stream(user_input: str):
             hint = args.get("query") or args.get("content") or ""
             yield emit_event("tool", content=f"调用 {name}({hint!r})")
 
-            result_text, sources = _execute_tool(name, args)
+            result_text, sources = _execute_tool(name, args, user_id)
             if sources:
                 pending_sources.extend(sources)
 
@@ -336,9 +365,9 @@ async def index():
 
 
 @app.post("/chat")
-async def chat(req: ChatRequest, _: dict = Depends(require_auth)):
+async def chat(req: ChatRequest, user: dict = Depends(require_auth)):
     return StreamingResponse(
-        run_agent_stream(req.message),
+        run_agent_stream(req.message, user["user_id"]),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     )
@@ -371,12 +400,14 @@ async def clear_chat_logs(_: dict = Depends(require_auth)):
 
 
 @app.get("/memories")
-async def list_memories(_: dict = Depends(require_auth)):
-    stats = db_client.get_collection_stats(get_mem_collection("default"))
+async def list_memories(user: dict = Depends(require_auth)):
+    ensure_mem_collection(db_client, user["user_id"])
+    mem_col = get_mem_collection(user["user_id"])
+    stats = db_client.get_collection_stats(mem_col)
     if stats["row_count"] == 0:
         return JSONResponse({"memories": []})
     results = db_client.query(
-        get_mem_collection("default"), filter='id != ""',
+        mem_col, filter='id != ""',
         output_fields=["id", "text", "created_at"]
     )
     memories = sorted([
@@ -387,11 +418,13 @@ async def list_memories(_: dict = Depends(require_auth)):
 
 
 @app.delete("/memories")
-async def clear_memories(_: dict = Depends(require_auth)):
-    results = db_client.query(get_mem_collection("default"), filter='id != ""', output_fields=["id"])
+async def clear_memories(user: dict = Depends(require_auth)):
+    ensure_mem_collection(db_client, user["user_id"])
+    mem_col = get_mem_collection(user["user_id"])
+    results = db_client.query(mem_col, filter='id != ""', output_fields=["id"])
     ids = [r["id"] for r in results]
     if ids:
-        db_client.delete(get_mem_collection("default"), ids=ids)
+        db_client.delete(mem_col, ids=ids)
     return JSONResponse({"status": "cleared"})
 
 
