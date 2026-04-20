@@ -47,3 +47,12 @@ def test_get_mem_collection():
     from kb_config import get_mem_collection
     assert get_mem_collection("alice") == "mem_alice"
     assert get_mem_collection("bob") == "mem_bob"
+
+
+def test_get_mem_collection_invalid_user_id():
+    from kb_config import get_mem_collection
+    import pytest
+    with pytest.raises(ValueError):
+        get_mem_collection("../evil")
+    with pytest.raises(ValueError):
+        get_mem_collection("user name")

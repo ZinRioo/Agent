@@ -1,4 +1,5 @@
 import os
+import re
 os.environ.setdefault("HF_HUB_OFFLINE", "1")  # 优先使用本地缓存，不联网检查更新
 from sentence_transformers import SentenceTransformer
 from faiss_store import FaissClient
@@ -37,6 +38,8 @@ def _make_schema(client) -> tuple:
 
 def get_mem_collection(user_id: str) -> str:
     """返回用户专属 memory collection 名称，如 mem_alice。"""
+    if not re.match(r'^[a-zA-Z0-9_-]+$', user_id):
+        raise ValueError(f"user_id 只允许字母、数字、下划线和连字符，收到：{user_id!r}")
     return f"mem_{user_id}"
 
 
