@@ -16,7 +16,11 @@ from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from pydantic import BaseModel
 from kb_config import (
     get_db_client, embed, ensure_mem_collection,
-    KB_COLLECTION, MEM_COLLECTION, search_kb
+    get_mem_collection, KB_COLLECTION, search_kb
+)
+from auth import (
+    require_auth, require_admin, init_keys,
+    load_keys, create_key, delete_key, verify_key,
 )
 from evaluate import EVAL_DATASET
 from rag_pipeline import (
@@ -32,9 +36,8 @@ llm = OpenAI(
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_API_KEY = os.environ.get("APP_API_KEY", "").strip()
 db_client = get_db_client()
-ensure_mem_collection(db_client)
+init_keys()
 
 # 混合检索器（全局单例，懒加载 Reranker 权重）
 hybrid_retriever = HybridRetriever(alpha=0.7, use_rerank=True)
@@ -42,12 +45,6 @@ hybrid_retriever = HybridRetriever(alpha=0.7, use_rerank=True)
 app = FastAPI(title="企业智能问答 Agent")
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
 
-
-def require_api_key(x_api_key: str | None = Header(default=None)):
-    if not APP_API_KEY:
-        return
-    if x_api_key != APP_API_KEY:
-        raise HTTPException(status_code=401, detail="Invalid API key")
 
 
 # ── 工具装饰器 ────────────────────────────────────────────
@@ -123,15 +120,7 @@ def search_kb(query: str, top_k: int = 3) -> str:
 def save_memory(content: str) -> str:
     """将用户提供的重要个人信息保存到长期记忆，以便跨会话使用。
 适用于：用户主动告知姓名、职位、偏好、待办等需要长期记忆的信息。"""
-    mem_id = f"mem_{datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')}"
-    vec = embed([content])[0]
-    db_client.insert(MEM_COLLECTION, [{
-        "id": mem_id,
-        "vector": vec,
-        "text": content,
-        "created_at": datetime.datetime.now().isoformat()
-    }])
-    return content
+    return ""  # 实际执行在 _execute_tool，由 user_id 决定写入哪个 collection
 
 
 @tool(descriptions={
@@ -141,22 +130,7 @@ def save_memory(content: str) -> str:
 def get_memories(query: str, top_k: int = 3) -> str:
     """从用户的长期记忆库中检索相关信息。
 适用于：用户询问之前说过的内容，或需要结合用户个人信息个性化回答时。"""
-    stats = db_client.get_collection_stats(MEM_COLLECTION)
-    if stats["row_count"] == 0:
-        return ""
-    vec = embed([query])[0]
-    results = db_client.search(
-        MEM_COLLECTION, [vec],
-        limit=min(top_k, stats["row_count"]),
-        output_fields=["text", "created_at"]
-    )
-    hits = results[0] if results else []
-    if not hits:
-        return ""
-    return "\n".join([
-        f"[{h['entity']['created_at'][:10]}] {h['entity']['text']}"
-        for h in hits
-    ])
+    return ""  # 实际执行在 _execute_tool，由 user_id 决定读取哪个 collection
 
 
 @tool(descriptions={
@@ -363,7 +337,7 @@ async def index():
 
 
 @app.post("/chat")
-async def chat(req: ChatRequest, _: None = Depends(require_api_key)):
+async def chat(req: ChatRequest, _: dict = Depends(require_auth)):
     return StreamingResponse(
         run_agent_stream(req.message),
         media_type="text/event-stream",
@@ -372,7 +346,7 @@ async def chat(req: ChatRequest, _: None = Depends(require_api_key)):
 
 
 @app.post("/chat-logs")
-async def add_chat_log(req: ChatLogRequest, _: None = Depends(require_api_key)):
+async def add_chat_log(req: ChatLogRequest, _: dict = Depends(require_auth)):
     """前端聊天完成后调用，保存 Q&A 到对话记录"""
     chat_log.append({
         "id": f"U{len(chat_log)+1:03d}",
@@ -387,23 +361,23 @@ async def add_chat_log(req: ChatLogRequest, _: None = Depends(require_api_key)):
 
 
 @app.get("/chat-logs")
-async def get_chat_logs(_: None = Depends(require_api_key)):
+async def get_chat_logs(_: dict = Depends(require_auth)):
     return JSONResponse({"logs": list(reversed(chat_log))})
 
 
 @app.delete("/chat-logs")
-async def clear_chat_logs(_: None = Depends(require_api_key)):
+async def clear_chat_logs(_: dict = Depends(require_auth)):
     chat_log.clear()
     return JSONResponse({"status": "cleared"})
 
 
 @app.get("/memories")
-async def list_memories(_: None = Depends(require_api_key)):
-    stats = db_client.get_collection_stats(MEM_COLLECTION)
+async def list_memories(_: dict = Depends(require_auth)):
+    stats = db_client.get_collection_stats(get_mem_collection("default"))
     if stats["row_count"] == 0:
         return JSONResponse({"memories": []})
     results = db_client.query(
-        MEM_COLLECTION, filter='id != ""',
+        get_mem_collection("default"), filter='id != ""',
         output_fields=["id", "text", "created_at"]
     )
     memories = sorted([
@@ -414,18 +388,18 @@ async def list_memories(_: None = Depends(require_api_key)):
 
 
 @app.delete("/memories")
-async def clear_memories(_: None = Depends(require_api_key)):
-    results = db_client.query(MEM_COLLECTION, filter='id != ""', output_fields=["id"])
+async def clear_memories(_: dict = Depends(require_auth)):
+    results = db_client.query(get_mem_collection("default"), filter='id != ""', output_fields=["id"])
     ids = [r["id"] for r in results]
     if ids:
-        db_client.delete(MEM_COLLECTION, ids=ids)
+        db_client.delete(get_mem_collection("default"), ids=ids)
     return JSONResponse({"status": "cleared"})
 
 
 @app.get("/health")
 async def health():
     kb_ready = db_client.has_collection(KB_COLLECTION)
-    mem_count = db_client.get_collection_stats(MEM_COLLECTION)["row_count"]
+    mem_count = db_client.get_collection_stats(get_mem_collection("default"))["row_count"]
     return JSONResponse({
         "status": "ok",
         "kb_ready": kb_ready,
@@ -435,11 +409,11 @@ async def health():
 
 @app.get("/auth-status")
 async def auth_status():
-    return JSONResponse({"enabled": bool(APP_API_KEY)})
+    return JSONResponse({"enabled": True})
 
 
 @app.get("/skills")
-async def get_skills(_: None = Depends(require_api_key)):
+async def get_skills(_: dict = Depends(require_auth)):
     return JSONResponse({
         "skills": [
             {
@@ -685,7 +659,7 @@ def run_custom_eval_stream(items: list):
 
 
 @app.post("/evaluate")
-async def evaluate(req: EvalRequest, _: None = Depends(require_api_key)):
+async def evaluate(req: EvalRequest, _: dict = Depends(require_auth)):
     if req.mode == "custom":
         generator = run_custom_eval_stream(req.items)
     else:
