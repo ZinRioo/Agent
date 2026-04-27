@@ -2,15 +2,15 @@ import os
 import re
 os.environ.setdefault("HF_HUB_OFFLINE", "1")  # 优先使用本地缓存，不联网检查更新
 from sentence_transformers import SentenceTransformer
-from faiss_store import FaissClient
+from chroma_store import ChromaClient
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-FAISS_DB_PATH = os.path.join(BASE_DIR, "faiss_db")
+FAISS_DB_PATH = os.path.join(BASE_DIR, "chroma_db")
 KB_COLLECTION = "company_docs"
 EMBED_DIM = 512
 
 _model: SentenceTransformer | None = None
-_client: FaissClient | None = None
+_client: ChromaClient | None = None
 
 
 def get_embed_model() -> SentenceTransformer:
@@ -24,10 +24,10 @@ def embed(texts: list[str]) -> list[list[float]]:
     return get_embed_model().encode(texts, normalize_embeddings=True).tolist()
 
 
-def get_db_client() -> FaissClient:
+def get_db_client() -> ChromaClient:
     global _client
     if _client is None:
-        _client = FaissClient(FAISS_DB_PATH, default_dim=EMBED_DIM)
+        _client = ChromaClient(FAISS_DB_PATH, default_dim=EMBED_DIM)
     return _client
 
 
@@ -43,14 +43,39 @@ def get_mem_collection(user_id: str) -> str:
     return f"mem_{user_id}"
 
 
-def ensure_mem_collection(client: FaissClient, user_id: str) -> None:
+def ensure_mem_collection(client: ChromaClient, user_id: str) -> None:
     """如果用户的 memory collection 不存在则创建。"""
     col = get_mem_collection(user_id)
     if not client.has_collection(col):
         client.create_collection(col)
 
 
-def search_kb(client: FaissClient, query: str, top_k: int = 3) -> tuple:
+def get_user_profile(client: ChromaClient, user_id: str) -> str:
+    """读取用户结构化画像文本，不存在时返回空字符串。"""
+    ensure_mem_collection(client, user_id)
+    col = get_mem_collection(user_id)
+    profile_id = f"profile_{user_id}"
+    rows = client.query(col, output_fields=["id", "text"])
+    for r in rows:
+        if r.get("id") == profile_id:
+            return r.get("text", "")
+    return ""
+
+
+def save_user_profile(client: ChromaClient, user_id: str, profile_text: str) -> None:
+    """覆盖写入用户画像（upsert），created_at 标记为 'profile' 便于过滤。"""
+    ensure_mem_collection(client, user_id)
+    col = get_mem_collection(user_id)
+    vec = embed([profile_text])[0]
+    client.insert(col, [{
+        "id": f"profile_{user_id}",
+        "vector": vec,
+        "text": profile_text,
+        "created_at": "profile",
+    }])
+
+
+def search_kb(client: ChromaClient, query: str, top_k: int = 3) -> tuple:
     if not client.has_collection(KB_COLLECTION):
         return [], "知识库未初始化，请先运行 rebuild_kb.py"
 

@@ -9,6 +9,8 @@ import json
 import time
 import inspect
 import datetime
+import threading
+import redis
 from openai import OpenAI
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
@@ -16,7 +18,8 @@ from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
 from pydantic import BaseModel, Field, field_validator
 from kb_config import (
     get_db_client, embed, ensure_mem_collection,
-    get_mem_collection, KB_COLLECTION, search_kb
+    get_mem_collection, KB_COLLECTION, search_kb,
+    get_user_profile, save_user_profile,
 )
 from auth import (
     require_auth, require_admin, init_keys,
@@ -35,12 +38,20 @@ llm = OpenAI(
     base_url="https://api.deepseek.com"
 )
 
+redis_client = redis.Redis(
+    host=os.environ.get("REDIS_HOST", "localhost"),
+    port=int(os.environ.get("REDIS_PORT", 6379)),
+    decode_responses=True,
+)
+HISTORY_MAX_TURNS = 10   # 保留最近 N 轮对话
+HISTORY_TTL = 60 * 60 * 2  # 2 小时无操作后过期
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 db_client = get_db_client()
 init_keys()
 
 # 混合检索器（全局单例，懒加载 Reranker 权重）
-hybrid_retriever = HybridRetriever(alpha=0.7, use_rerank=True)
+hybrid_retriever = HybridRetriever(alpha=0.7, use_rerank=True, llm=llm)
 
 app = FastAPI(title="企业智能问答 Agent")
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
@@ -138,7 +149,7 @@ def get_memories(query: str, top_k: int = 3) -> str:
     "top_k": "初步检索数量，默认 5",
     "rerank_top_n": "重排后保留数量，默认 3",
 })
-def hybrid_search(query: str, top_k: int = 5, rerank_top_n: int = 3) -> list:
+def hybrid_search(query: str, top_k: int = 8, rerank_top_n: int = 5) -> list:
     """在知识库中执行混合检索（向量+BM25+Rerank），返回最相关的文档块。
 所有用户问题都必须先调用此工具检索，再根据结果回答。"""
     return hybrid_retriever.search(query, top_k=top_k, rerank_top_n=rerank_top_n)
@@ -153,7 +164,7 @@ REACT_SYSTEM_PROMPT = (
     "1. 任何问题都必须先调用 hybrid_search 检索知识库\n"
     "2. 检索结果相关性不足时，换关键词最多再检索一次\n"
     "3. 只根据检索到的文档内容作答，引用时在句尾标注 [1][2] 等编号\n"
-    "4. 知识库中没有相关内容时，直接回复：'抱歉，知识库中没有关于该问题的内容。'\n"
+    "4. 文档中有部分相关内容时，尽量提炼作答；只有文档完全不涉及该问题时，才回复：'抱歉，知识库中没有关于该问题的内容。'\n"
     "   不得根据自身知识补充、推断或编造任何信息\n"
     "5. 用户提供个人信息 → 调用 save_memory 保存\n"
     "6. 用户询问之前说过的内容 → 调用 get_memories\n"
@@ -205,6 +216,9 @@ def _execute_tool(tool_name: str, args: dict, user_id: str) -> tuple[str, list |
             output_fields=["text", "created_at"],
         )
         hits = results[0] if results else []
+        # 过滤掉结构化画像条目（id=profile_{user_id}）
+        profile_id = f"profile_{user_id}"
+        hits = [h for h in hits if h.get("id") != profile_id]
         if not hits:
             return "暂无相关记忆。", None
         return "\n".join(
@@ -232,11 +246,116 @@ def _execute_tool(tool_name: str, args: dict, user_id: str) -> tuple[str, list |
     return f"未知工具：{tool_name}", None
 
 
+# ── 用户画像（结构化记忆层）────────────────────────────────
+
+def _extract_user_info(conversation_text: str) -> str:
+    """LLM call①：从对话中提取用户个人信息，无则返回空字符串。"""
+    resp = llm.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "从以下对话中提取用户的个人信息（职业、技能、偏好、背景等）。\n"
+                    "只提取明确表达的事实，不要推断。\n"
+                    "如果没有任何用户个人信息，只输出：无\n"
+                    "否则用简洁的中文句子描述提取到的信息。"
+                ),
+            },
+            {"role": "user", "content": conversation_text},
+        ],
+        max_tokens=100,
+        temperature=0.0,
+    )
+    result = resp.choices[0].message.content.strip()
+    return "" if result == "无" else result
+
+
+def _merge_profile(existing: str, new_info: str) -> str:
+    """LLM call②：将新信息与现有画像合并，返回更新后的完整画像。"""
+    resp = llm.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "将新信息合并到现有用户画像中，输出更新后的完整画像。\n"
+                    "保留现有信息，用新信息覆盖冲突字段，去除重复内容。\n"
+                    "只输出画像文本，不要解释。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"现有画像：{existing}\n\n新信息：{new_info}",
+            },
+        ],
+        max_tokens=200,
+        temperature=0.0,
+    )
+    return resp.choices[0].message.content.strip()
+
+
+def _update_profile_background(user_id: str, user_input: str, final_answer: str):
+    """后台线程：提取本轮对话中的用户信息，merge 写入用户画像。"""
+    try:
+        conversation_text = f"用户：{user_input}\nAI：{final_answer}"
+        new_info = _extract_user_info(conversation_text)
+        if not new_info:
+            return
+        existing = get_user_profile(db_client, user_id)
+        merged = _merge_profile(existing, new_info) if existing else new_info
+        save_user_profile(db_client, user_id, merged)
+    except Exception:
+        pass  # 画像更新失败不影响主流程
+
+
 # ── 流式 Agent 主处理 ─────────────────────────────────────
 
 def emit_event(event_type: str, **payload):
     body = {"type": event_type, **payload}
     return f"data: {json.dumps(body)}\n\n"
+
+
+def _route_skill(user_input: str):
+    """
+    用 LLM 根据问题内容选择最合适的技能，失败时降级到 general。
+
+    路由逻辑：把所有已注册技能的 name + description 列给 LLM，
+    让它只返回一个 name；解析失败或返回未知名称时回退到 general。
+    """
+    candidates = list_skills()
+    if len(candidates) == 1:
+        return candidates[0]
+
+    skill_list = "\n".join(
+        f"- {s.name}: {s.description}" for s in candidates
+    )
+    try:
+        resp = llm.chat.completions.create(
+            model="deepseek-chat",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "根据用户问题，从以下技能中选择最合适的一个，"
+                        "只输出技能的 name，不要输出其他内容：\n" + skill_list
+                    ),
+                },
+                {"role": "user", "content": user_input},
+            ],
+            max_tokens=20,
+            temperature=0.0,
+        )
+        name = resp.choices[0].message.content.strip()
+        return get_skill(name)
+    except Exception:
+        pass
+
+    # 降级：返回 general
+    try:
+        return get_skill("general")
+    except KeyError:
+        return candidates[0]
 
 
 def run_agent_stream(user_input: str, user_id: str):
@@ -249,26 +368,65 @@ def run_agent_stream(user_input: str, user_id: str):
     ...直到 LLM 不再调用工具，输出最终答案
 
     SSE 事件：
+      skill   - 路由结果（技能名称和标签）
       tool    - 工具调用提示
       sources - 知识库来源（hybrid_search 后发出）
       text    - 流式答案 token
       done    - 结束标志
     """
+    # ── 路由：选择技能 ────────────────────────────────────────
+    skill = _route_skill(user_input)
+    yield emit_event("skill", name=skill.name, label=skill.label)
+
+    # ── 外部技能：直接调用 MCP adapter，不走 ReAct 循环 ────────
+    if skill.adapter == "mcp_stdio":
+        yield emit_event("tool", content=f"调用外部技能「{skill.label}」")
+        try:
+            result = call_mcp_tool(skill.adapter_config, user_input)
+        except Exception as e:
+            result = f"外部技能调用失败：{e}"
+        yield emit_event("text", content=result)
+        yield emit_event("done")
+        return
+
+    # ── 内置技能：按 allowed_tools 过滤可用工具集 ─────────────
+    active_tools = [
+        t for t in TOOLS
+        if t["function"]["name"] in skill.allowed_tools
+    ]
+
+    # ── 从 Redis 加载对话历史 ──────────────────────────────
+    history: list = []
+    try:
+        raw = redis_client.get(f"history:{user_id}")
+        if raw:
+            history = json.loads(raw)
+    except Exception:
+        pass  # Redis 不可用时降级为无历史
+
+    # ── 加载用户画像，注入 system prompt ─────────────────────
+    profile = get_user_profile(db_client, user_id)
+    profile_note = f"\n\n【用户画像】\n{profile}" if profile else ""
+
     MAX_STEPS = 6
     messages = [
-        {"role": "system", "content": REACT_SYSTEM_PROMPT},
+        {"role": "system", "content": skill.system_prompt + profile_note},
+        *history,
         {"role": "user",   "content": user_input},
     ]
+    final_answer = ""  # 记录最终答案，用于写回历史
 
     for _ in range(MAX_STEPS):
         # ── Thought: 流式调用 LLM（带 tools）─────────────────────
-        stream = llm.chat.completions.create(
+        call_kwargs: dict = dict(
             model="deepseek-chat",
             messages=messages,
-            tools=TOOLS,
-            tool_choice="auto",
             stream=True,
         )
+        if active_tools:
+            call_kwargs["tools"] = active_tools
+            call_kwargs["tool_choice"] = "auto"
+        stream = llm.chat.completions.create(**call_kwargs)
 
         # 累积流式响应：text token 直接 yield，tool_call delta 按 index 拼接
         tool_call_slots: dict[int, dict] = {}   # index -> {id, name, arguments}
@@ -296,6 +454,7 @@ def run_agent_stream(user_input: str, user_id: str):
 
         # 无工具调用 → LLM 已直接输出最终答案，退出循环
         if not tool_call_slots:
+            final_answer = assistant_text
             break
 
         # ── Action: 构造 assistant message 并执行每个工具 ─────────
@@ -338,6 +497,27 @@ def run_agent_stream(user_input: str, user_id: str):
         # sources 在下一轮 LLM 回答前发出，确保早于 text 到达前端
         if pending_sources:
             yield emit_event("sources", sources=pending_sources)
+
+    # ── 将本轮对话写回 Redis ───────────────────────────────
+    if final_answer:
+        try:
+            history.append({"role": "user", "content": user_input})
+            history.append({"role": "assistant", "content": final_answer})
+            history = history[-(HISTORY_MAX_TURNS * 2):]
+            redis_client.setex(
+                f"history:{user_id}",
+                HISTORY_TTL,
+                json.dumps(history, ensure_ascii=False),
+            )
+        except Exception:
+            pass  # Redis 不可用时静默跳过
+
+        # ── 异步更新用户画像（不阻塞响应）────────────────────
+        threading.Thread(
+            target=_update_profile_background,
+            args=(user_id, user_input, final_answer),
+            daemon=True,
+        ).start()
 
     yield emit_event("done")
 
@@ -436,6 +616,13 @@ async def list_memories(user: dict = Depends(require_auth)):
         for r in results
     ], key=lambda x: x["date"], reverse=True)
     return JSONResponse({"memories": memories})
+
+
+@app.delete("/history")
+async def clear_history(user: dict = Depends(require_auth)):
+    """清除当前用户的对话历史"""
+    redis_client.delete(f"history:{user['user_id']}")
+    return JSONResponse({"status": "cleared"})
 
 
 @app.delete("/memories")
@@ -565,7 +752,7 @@ def _eval_one_stream(item: dict):
 
     for _ in range(3):
         # 混合检索
-        docs = hybrid_retriever.search(search_query, top_k=5, rerank_top_n=3)
+        docs = hybrid_retriever.search(search_query, top_k=8, rerank_top_n=5)
         final_docs = docs
         retrieved_topic = docs[0]["doc"].get("topic", "无") if docs else "无"
 
