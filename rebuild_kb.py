@@ -15,7 +15,7 @@ from rag_pipeline import chunk_document
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SOURCES_CONFIG_PATH = os.path.join(BASE_DIR, "kb_sources.json")
+SOURCES_CONFIG_PATH = os.path.join(BASE_DIR, "config", "kb_sources.json")
 
 
 def load_source_configs() -> list[dict]:
