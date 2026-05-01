@@ -94,13 +94,15 @@ def collect_changed_docs(documents: list[dict], existing_docs: dict[str, dict]):
     return new_docs, changed_docs, unchanged_docs
 
 
-def build_chunks(documents: list[dict]) -> list[dict]:
-    chunks: list[dict] = []
+def build_chunks(documents: list[dict]) -> tuple[list[dict], list[dict]]:
+    all_children: list[dict] = []
+    all_parents:  list[dict] = []
     for doc in documents:
-        current = chunk_document(doc, chunk_size=150, overlap=30)
-        chunks.extend(current)
-        print(f"  {doc['id']} ({doc['title']}) -> {len(current)} chunks")
-    return chunks
+        children, parents = chunk_document(doc)
+        all_children.extend(children)
+        all_parents.extend(parents)
+        print(f"  {doc['id']} ({doc['title']}) -> {len(children)} child chunks, {len(parents)} parent chunks")
+    return all_children, all_parents
 
 
 def sanity_check(client):
@@ -157,6 +159,7 @@ def main():
         f"{len(deleted_doc_ids)} deleted"
     )
 
+    # 删除过时的子块（向量索引）和父块（侧表）
     delete_ids: list[str] = []
     for doc_id in deleted_doc_ids:
         delete_ids.extend(existing_docs[doc_id]["chunk_ids"])
@@ -165,16 +168,24 @@ def main():
 
     if delete_ids:
         client.delete(KB_COLLECTION, ids=delete_ids)
-        print(f"Deleted {len(delete_ids)} stale chunks")
+        print(f"Deleted {len(delete_ids)} stale child chunks")
+
+    doc_ids_to_clean = list(deleted_doc_ids) + [doc["id"] for doc in changed_docs]
+    if doc_ids_to_clean:
+        client.delete_parents_by_doc_id(KB_COLLECTION, doc_ids_to_clean)
+        print(f"Deleted parent chunks for {len(doc_ids_to_clean)} docs")
 
     if docs_to_upsert:
-        chunks = build_chunks(docs_to_upsert)
-        print(f"\nEmbedding {len(chunks)} chunks...")
-        vectors = embed([chunk["text"] for chunk in chunks])
-        for chunk, vec in zip(chunks, vectors):
+        children, parents = build_chunks(docs_to_upsert)
+        print(f"\nEmbedding {len(children)} child chunks...")
+        vectors = embed([c["text"] for c in children])
+        for chunk, vec in zip(children, vectors):
             chunk["vector"] = vec
-        client.insert(KB_COLLECTION, chunks)
-        print(f"Inserted {len(chunks)} chunks from {len(docs_to_upsert)} documents")
+        client.insert(KB_COLLECTION, children)
+        print(f"Inserted {len(children)} child chunks from {len(docs_to_upsert)} documents")
+        if parents:
+            client.insert_parents(KB_COLLECTION, parents)
+            print(f"Stored {len(parents)} parent chunks")
     else:
         print("No changed documents detected, skipping embeddings")
 

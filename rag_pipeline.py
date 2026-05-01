@@ -11,60 +11,91 @@ from __future__ import annotations
 import re
 import json
 import math
+import jieba
 from openai import OpenAI
 from kb_config import get_db_client, embed, KB_COLLECTION
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# 1. 索引优化：滑动窗口文档分块
+# 1. 索引优化：自适应双层分块（父子块）
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def chunk_document(doc: dict, chunk_size: int = 150, overlap: int = 30) -> list[dict]:
-    """
-    滑动窗口分块：将文档切割为带重叠的小块，保留块间上下文连续性。
-
-    参数：
-        chunk_size : 每块最大字符数（默认 150）
-        overlap    : 相邻块重叠字符数（默认 30），防止语义在块边界被截断
-
-    ID 格式：{doc_id}_c{chunk_index:03d}，如 "doc3_c000"
-    返回   ：可直接插入知识库的 dict 列表（不含 vector 字段，由调用方补充）
-    """
-    text = doc["text"]
-    chunks: list[dict] = []
+def _split_text(text: str, chunk_size: int, overlap: int) -> list[str]:
+    """滑动窗口切分文本，在标点自然边界截断。"""
+    pieces: list[str] = []
     start = 0
-    idx = 0
-
     while start < len(text):
         end = start + chunk_size
         piece = text[start:end]
-
-        # 在自然边界截断，避免破坏语义单元
         if end < len(text):
             for sep in ("。", "；", "，"):
                 pos = piece.rfind(sep)
                 if pos > chunk_size // 2:
                     piece = piece[: pos + 1]
                     break
+        pieces.append(piece)
+        if end >= len(text):
+            break   # 已到末尾，避免 overlap 导致的微小尾块死循环
+        start += max(len(piece) - overlap, 1)
+    return pieces
 
-        chunks.append({
-            "id":          f"{doc['id']}_c{idx:03d}",
-            "doc_id":      doc["id"],
-            "chunk_index": idx,
-            "text":        piece,
-            "content_hash": doc.get("content_hash", ""),
-            "topic":       doc.get("topic", ""),
-            "category":    doc.get("category", ""),
-            "title":       doc.get("title", ""),
-            "source_type": doc.get("source_type", ""),
-            "source_path": doc.get("source_path", ""),
+
+def chunk_document(doc: dict) -> tuple[list[dict], list[dict]]:
+    """
+    自适应双层分块策略：
+
+    - 短文档（原始文本 ≤ 300 字）：整条作为一个子块，不切分，无父块
+    - 长文档（> 300 字）：先切父块（400 字，overlap=50），
+      再把父块切子块（150 字，overlap=20）
+
+    检索用子块（精度高），生成用父块（上下文完整）。
+    子块含 parent_chunk_id 字段；父块仅存文本，不参与向量检索。
+
+    返回：(child_chunks, parent_chunks)
+        child_chunks  — 带 vector 字段槽的列表，可直接 embed 后插入知识库
+        parent_chunks — 无 vector，通过 insert_parents 存入侧表
+    """
+    text = doc["text"]
+    meta = {k: doc.get(k, "") for k in (
+        "content_hash", "topic", "category", "title", "source_type", "source_path"
+    )}
+
+    if len(text) <= 300:
+        return [{
+            "id":              f"{doc['id']}_c000",
+            "doc_id":          doc["id"],
+            "chunk_index":     0,
+            "parent_chunk_id": "",
+            "text":            text,
+            **meta,
+        }], []
+
+    # 长文档：父块 → 子块
+    parent_texts = _split_text(text, chunk_size=400, overlap=50)
+    parent_chunks: list[dict] = []
+    child_chunks:  list[dict] = []
+    child_idx = 0
+
+    for p_idx, p_text in enumerate(parent_texts):
+        parent_id = f"{doc['id']}_p{p_idx:03d}"
+        parent_chunks.append({
+            "id":     parent_id,
+            "doc_id": doc["id"],
+            "text":   p_text,
+            **meta,
         })
+        for c_text in _split_text(p_text, chunk_size=150, overlap=20):
+            child_chunks.append({
+                "id":              f"{doc['id']}_c{child_idx:03d}",
+                "doc_id":          doc["id"],
+                "chunk_index":     child_idx,
+                "parent_chunk_id": parent_id,
+                "text":            c_text,
+                **meta,
+            })
+            child_idx += 1
 
-        advance = len(piece) - overlap
-        start += max(advance, 1)   # 防止死循环（极短文档）
-        idx += 1
-
-    return chunks
+    return child_chunks, parent_chunks
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -73,14 +104,14 @@ def chunk_document(doc: dict, chunk_size: int = 150, overlap: int = 30) -> list[
 
 class _BM25:
     """
-    纯 Python Okapi BM25，字符级分词，专为中文短文本优化。
+    纯 Python Okapi BM25，jieba 词级分词，专为中文短文本优化。
     k1=1.5, b=0.75（标准默认值）
     """
 
     def __init__(self, corpus: list[str]):
         self.k1 = 1.5
         self.b  = 0.75
-        self._tok: list[list[str]] = [list(t) for t in corpus]
+        self._tok: list[list[str]] = [jieba.lcut(t) for t in corpus]
         self._N   = len(corpus)
         dl        = [len(t) for t in self._tok]
         self._dl  = dl
@@ -99,7 +130,7 @@ class _BM25:
 
     def score(self, query: str) -> list[float]:
         """返回 query 对语料中每个文档的 BM25 分值（与语料等长列表）。"""
-        q_tokens = list(query)
+        q_tokens = jieba.lcut(query)
         scores   = []
         for i, tokens in enumerate(self._tok):
             tf_map: dict[str, int] = {}
@@ -145,11 +176,13 @@ class HybridRetriever:
         alpha: float = 0.7,
         use_rerank: bool = True,
         reranker_model: str = "BAAI/bge-reranker-base",
+        llm: OpenAI | None = None,
     ):
         self.alpha          = alpha
         self.use_rerank     = use_rerank
         self.reranker_model = reranker_model
         self._client        = get_db_client()
+        self._llm           = llm
         self._docs_cache: list[dict] | None = None
 
     # ── 全量文档缓存（BM25 用）──────────────────────────────────
@@ -162,7 +195,7 @@ class HybridRetriever:
                 filter='id != ""',
                 output_fields=[
                     "id", "text", "topic", "category", "doc_id", "chunk_index",
-                    "title", "source_type", "source_path",
+                    "parent_chunk_id", "title", "source_type", "source_path",
                 ],
             )
         return self._docs_cache
@@ -170,6 +203,34 @@ class HybridRetriever:
     def reset_cache(self):
         """知识库重建后调用，清除 BM25 文档缓存。"""
         self._docs_cache = None
+
+    # ── Query Rewriting ───────────────────────────────────────────
+
+    def _rewrite_query(self, query: str) -> list[str]:
+        """用 LLM 把问句改写为 2-3 个检索关键词串，失败时返回空列表。"""
+        if self._llm is None:
+            return []
+        try:
+            resp = self._llm.chat.completions.create(
+                model="deepseek-chat",
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是检索关键词生成器。将用户问题改写为2-3个简短的检索关键词串，"
+                            "每行一个，只输出关键词串，不要解释。\n"
+                            "示例：\n输入：员工能请几天年假？\n输出：\n年假天数\n员工假期规定\n带薪休假政策"
+                        ),
+                    },
+                    {"role": "user", "content": query},
+                ],
+                max_tokens=30,
+                temperature=0.0,
+            )
+            text = resp.choices[0].message.content.strip()
+            return [line.strip() for line in text.splitlines() if line.strip()]
+        except Exception:
+            return []
 
     # ── 单路检索 ─────────────────────────────────────────────────
 
@@ -229,6 +290,24 @@ class HybridRetriever:
             for did in sorted(rrf, key=lambda x: rrf[x], reverse=True)
         ]
 
+    # ── 父块上下文补全 ────────────────────────────────────────────
+
+    def _enrich_with_parent(self, results: list[dict]) -> list[dict]:
+        """命中子块后，用父块文本替换 doc['text']，为生成阶段提供完整上下文。"""
+        parent_ids = [
+            r["doc"]["parent_chunk_id"]
+            for r in results
+            if r["doc"].get("parent_chunk_id")
+        ]
+        if not parent_ids:
+            return results
+        parents = self._client.get_parents(KB_COLLECTION, parent_ids)
+        for r in results:
+            pid = r["doc"].get("parent_chunk_id")
+            if pid and pid in parents:
+                r["doc"]["text"] = parents[pid]["text"]
+        return results
+
     # ── Cross-Encoder 重排序 ──────────────────────────────────────
 
     def _rerank(self, query: str, candidates: list[dict], top_n: int) -> list[dict]:
@@ -259,14 +338,32 @@ class HybridRetriever:
         if not self._client.has_collection(KB_COLLECTION):
             return []
 
-        fused = self._rrf_fuse(
-            self._vector_search(query, top_k),
-            self._bm25_search(query, top_k),
-        )
+        # Query rewriting：原始 query + 改写关键词串，取并集后 RRF 融合
+        all_queries = [query] + self._rewrite_query(query)
+
+        seen_vec:  set[str] = set()
+        seen_bm25: set[str] = set()
+        merged_vec:  list[dict] = []
+        merged_bm25: list[dict] = []
+        for q in all_queries:
+            for item in self._vector_search(q, top_k):
+                did = item["doc"]["id"]
+                if did not in seen_vec:
+                    seen_vec.add(did)
+                    merged_vec.append(item)
+            for item in self._bm25_search(q, top_k):
+                did = item["doc"]["id"]
+                if did not in seen_bm25:
+                    seen_bm25.add(did)
+                    merged_bm25.append(item)
+
+        fused = self._rrf_fuse(merged_vec, merged_bm25)
 
         if self.use_rerank and fused:
-            return self._rerank(query, fused, rerank_top_n)
-        return fused[:rerank_top_n]
+            ranked = self._rerank(query, fused, rerank_top_n)
+        else:
+            ranked = fused[:rerank_top_n]
+        return self._enrich_with_parent(ranked)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

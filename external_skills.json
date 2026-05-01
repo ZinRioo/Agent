@@ -1,5 +1,90 @@
 [
   {
+    "_comment": "启用前：设置环境变量 BRAVE_API_KEY，申请地址 https://brave.com/search/api/",
+    "name": "web_search",
+    "label": "网络搜索",
+    "description": "当知识库中没有相关内容、需要查询实时信息、新闻、最新数据时使用。",
+    "allowed_tools": [],
+    "system_prompt": "你是一个网络搜索助手。将用户问题作为搜索词进行搜索，基于搜索结果给出准确、简洁的回答，并注明信息来源。",
+    "enabled": false,
+    "adapter": "mcp_stdio",
+    "adapter_config": {
+      "server_name": "brave-search",
+      "tool_name": "brave_web_search",
+      "argument_name": "query",
+      "timeout_ms": 30000
+    }
+  },
+
+  {
+    "_comment": "启用前：确认 ./docs 目录存在，docs 目录下存放企业文档。",
+    "name": "file_reader",
+    "label": "文档读取",
+    "description": "当用户明确要求查看某个文件内容、列出文档目录，或需要直接读取具体文件时使用。",
+    "allowed_tools": [],
+    "system_prompt": "你是一个文件读取助手。用户会告诉你需要读取的文件路径，你来获取并展示文件内容。路径相对于 ./docs 目录。",
+    "enabled": false,
+    "adapter": "mcp_stdio",
+    "adapter_config": {
+      "server_name": "filesystem",
+      "tool_name": "read_file",
+      "argument_name": "path",
+      "timeout_ms": 15000
+    }
+  },
+
+  {
+    "_comment": "启用前：将 enterprise.db 放置在项目根目录，或修改 external_mcp_servers.json 中 sqlite 的 --db-path 路径。",
+    "name": "data_query",
+    "label": "数据库查询",
+    "description": "当用户需要查询结构化数据、统计数据、人员信息、订单记录等数据库中的内容时使用。用户应提供 SQL 查询语句。",
+    "allowed_tools": [],
+    "system_prompt": "你是一个数据库查询助手。将用户的自然语言需求转化为 SQL SELECT 语句，查询企业数据库并以清晰的表格或列表形式返回结果。只执行 SELECT 查询，不执行写操作。",
+    "enabled": false,
+    "adapter": "mcp_stdio",
+    "adapter_config": {
+      "server_name": "sqlite",
+      "tool_name": "read-query",
+      "argument_name": "query",
+      "timeout_ms": 30000
+    }
+  },
+
+  {
+    "_comment": "启用前：设置环境变量 SLACK_BOT_TOKEN（xoxb- 开头）和 SLACK_TEAM_ID。Bot 需要 channels:history、search:read 权限。",
+    "name": "slack_search",
+    "label": "Slack 搜索",
+    "description": "当用户需要查找 Slack 中的历史消息、讨论记录、团队沟通内容时使用。",
+    "allowed_tools": [],
+    "system_prompt": "你是一个 Slack 消息搜索助手。根据用户问题搜索相关的 Slack 消息，提取关键信息，给出简洁的摘要并注明频道和时间。",
+    "enabled": false,
+    "adapter": "mcp_stdio",
+    "adapter_config": {
+      "server_name": "slack",
+      "tool_name": "slack_search_messages",
+      "argument_name": "query",
+      "timeout_ms": 30000
+    }
+  },
+
+  {
+    "_comment": "启用前：设置环境变量 GITHUB_PERSONAL_ACCESS_TOKEN，需要 repo 读权限。",
+    "name": "github_search",
+    "label": "GitHub 搜索",
+    "description": "当用户需要查找代码实现、搜索仓库、查看 Issue、Pull Request 或技术文档时使用。",
+    "allowed_tools": [],
+    "system_prompt": "你是一个 GitHub 代码搜索助手。根据用户问题搜索相关代码、Issue 或文档，提取关键片段并给出说明，注明仓库和文件路径。",
+    "enabled": false,
+    "adapter": "mcp_stdio",
+    "adapter_config": {
+      "server_name": "github",
+      "tool_name": "search_code",
+      "argument_name": "query",
+      "timeout_ms": 30000
+    }
+  },
+
+  {
     "name": "external_policy_lookup",
     "label": "外部政策查询",
     "description": "当问题应该交给外部 MCP 服务查询时使用，例如外部知识库、第三方业务系统或其他团队的 Agent。",

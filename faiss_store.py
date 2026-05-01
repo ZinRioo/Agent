@@ -29,6 +29,9 @@ class FaissClient:
     def _docs_path(self, name: str) -> str:
         return os.path.join(self.db_dir, name, "docs.pkl")
 
+    def _parents_path(self, name: str) -> str:
+        return os.path.join(self.db_dir, name, "parents.pkl")
+
     def _load(self, name: str) -> dict | None:
         if name in self._cache:
             return self._cache[name]
@@ -162,3 +165,44 @@ class FaissClient:
     def get_collection_stats(self, name: str) -> dict:
         col = self._load(name)
         return {"row_count": len(col["docs"]) if col else 0}
+
+    # ── 父块侧表（无向量，仅元数据）────────────────────────────────
+
+    def insert_parents(self, name: str, parents: list[dict]):
+        """将父块 dict 列表存入 parents.pkl（以 id 为键，增量合并）。"""
+        path = self._parents_path(name)
+        col_dir = os.path.join(self.db_dir, name)
+        os.makedirs(col_dir, exist_ok=True)
+        store: dict[str, dict] = {}
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                store = pickle.load(f)
+        for p in parents:
+            store[p["id"]] = p
+        with open(path, "wb") as f:
+            pickle.dump(store, f)
+
+    def get_parents(self, name: str, ids: list[str]) -> dict[str, dict]:
+        """批量查询父块，返回 {parent_id: parent_doc}。"""
+        path = self._parents_path(name)
+        if not os.path.exists(path):
+            return {}
+        with open(path, "rb") as f:
+            store: dict[str, dict] = pickle.load(f)
+        return {pid: store[pid] for pid in ids if pid in store}
+
+    def delete_parents_by_doc_id(self, name: str, doc_ids: list[str]):
+        """删除属于指定 doc_id 的所有父块。"""
+        path = self._parents_path(name)
+        if not os.path.exists(path):
+            return
+        with open(path, "rb") as f:
+            store: dict[str, dict] = pickle.load(f)
+        target = set(doc_ids)
+        to_del = [pid for pid, p in store.items() if p.get("doc_id") in target]
+        if not to_del:
+            return
+        for pid in to_del:
+            del store[pid]
+        with open(path, "wb") as f:
+            pickle.dump(store, f)

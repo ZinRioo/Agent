@@ -1,0 +1,24 @@
+# Web 框架
+fastapi
+uvicorn[standard]
+
+# LLM / Agent
+openai
+langchain-openai
+langchain-core
+langgraph
+
+# 向量数据库
+chromadb
+
+# Embedding
+sentence-transformers
+
+# 检索
+jieba
+
+# 缓存 / 存储
+redis
+
+# 工具
+python-dotenv

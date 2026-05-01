@@ -5,7 +5,7 @@ from sentence_transformers import SentenceTransformer
 from chroma_store import ChromaClient
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-FAISS_DB_PATH = os.path.join(BASE_DIR, "chroma_db")
+CHROMA_DB_PATH = os.path.join(BASE_DIR, "chroma_db")
 KB_COLLECTION = "company_docs"
 EMBED_DIM = 512
 
@@ -27,12 +27,12 @@ def embed(texts: list[str]) -> list[list[float]]:
 def get_db_client() -> ChromaClient:
     global _client
     if _client is None:
-        _client = ChromaClient(FAISS_DB_PATH, default_dim=EMBED_DIM)
+        _client = ChromaClient(CHROMA_DB_PATH, default_dim=EMBED_DIM)
     return _client
 
 
 def _make_schema(client) -> tuple:
-    """兼容 rebuild_kb.py 的调用，FAISS 不需要 schema，返回占位值。"""
+    """兼容 rebuild_kb.py 的调用，ChromaDB 不需要 schema，返回占位值。"""
     return None, None
 
 

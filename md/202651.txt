@@ -1,0 +1,12 @@
+load_history() from Redis是是谁执行？
+
+Class AgentConfig{
+    name:          str
+    label:         str
+    description:   str
+    system_prompt: str
+    allowed_tools: tuple[str, ...] = field(default_factory=tuple)
+    model:         str = "deepseek-chat"
+    temperature:   float = 0.0
+    source:        str = "builtin"   # "builtin" | "external"
+}
